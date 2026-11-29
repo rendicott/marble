@@ -120,7 +120,7 @@ func (ix *Index) Search(q Query, opt Options) (Result, error) {
 
 	phraseSet := map[string]bool{}
 	if q.Phrase != "" {
-		ph, err := ix.query(q.Phrase, kind, fetch)
+		ph, err := ix.query(q.Phrase, kind, fetch, q.Terms)
 		if err != nil {
 			return res, err
 		}
@@ -152,7 +152,7 @@ func (ix *Index) Search(q Query, opt Options) (Result, error) {
 			continue
 		}
 		seenExpr[rg.expr] = true
-		hits, err := ix.query(rg.expr, kind, fetch)
+		hits, err := ix.query(rg.expr, kind, fetch, q.Terms)
 		if err != nil {
 			return res, err
 		}
@@ -206,7 +206,7 @@ type rawHit struct {
 	body     string
 }
 
-func (ix *Index) query(expr, kind string, limit int) ([]rawHit, error) {
+func (ix *Index) query(expr, kind string, limit int, terms []string) ([]rawHit, error) {
 	sqlText := fmt.Sprintf(`
 		SELECT d.path, d.kind, d.title, d.headings, d.body, d.size_bytes,
 		       bm25(mem_fts, %g, %g, %g, %g) AS score,
@@ -228,9 +228,13 @@ func (ix *Index) query(expr, kind string, limit int) ([]rawHit, error) {
 		if err := rows.Scan(&h.Path, &h.Kind, &h.Title, &h.headings, &h.body, &h.SizeBytes, &h.Score, &snip); err != nil {
 			return nil, err
 		}
-		h.Excerpt = oneLine(snip)
-		if h.Excerpt == "" {
-			h.Excerpt = oneLine(h.Title)
+		if ex, ok := headingExcerpt(h.body, terms); ok {
+			h.Excerpt = ex
+		} else {
+			h.Excerpt = oneLine(snip)
+			if h.Excerpt == "" {
+				h.Excerpt = oneLine(h.Title)
+			}
 		}
 		out = append(out, h)
 	}

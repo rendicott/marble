@@ -669,6 +669,7 @@ type memFetchArgs struct {
 	Path      string `json:"path"`
 	Topic     string `json:"topic"`
 	SessionID string `json:"session_id"`
+	Heading   string `json:"heading"`
 }
 
 func (r *Registry) memoryFetch(argsJSON string) (string, error) {
@@ -695,7 +696,15 @@ func (r *Registry) memoryFetch(argsJSON string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return string(data), nil
+	text := string(data)
+	if strings.TrimSpace(a.Heading) == "" {
+		return text, nil
+	}
+	section, ok := memsearch.SectionByHeading(text, a.Heading)
+	if !ok {
+		return fmt.Sprintf("no heading matching %q; returning the whole file\n%s", strings.TrimSpace(a.Heading), text), nil
+	}
+	return section, nil
 }
 
 type memWriteArgs struct {

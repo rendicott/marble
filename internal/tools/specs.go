@@ -504,13 +504,14 @@ func allSpecs() []model.ToolSpec {
 				},
 				"required": []string{"query"},
 			}),
-		spec("memory_fetch", "Fetch full contents of a memory file by path, topic, or session_id.",
+		spec("memory_fetch", "Fetch a memory file by path, topic, or session_id. Optional heading returns only the section whose heading contains that text.",
 			map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
 					"path":       map[string]interface{}{"type": "string"},
 					"topic":      map[string]interface{}{"type": "string"},
 					"session_id": map[string]interface{}{"type": "string"},
+					"heading":    map[string]interface{}{"type": "string", "description": "Case-insensitive ATX heading substring. Returns that section, or the whole file with a note if nothing matches."},
 				},
 			}),
 		spec("memory_write", "Persist intentional knowledge under $MEMORY/knowledge/.",

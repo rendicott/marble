@@ -502,6 +502,37 @@ func searchPaths(out string) []string {
 	return paths
 }
 
+func TestMemoryFetchHeadingSection(t *testing.T) {
+	root := t.TempDir()
+	body := "# Top\n\nintro paragraph\n\n## Setup\n\nDo the setup steps here.\n\n### Detail\n\nNested detail stays.\n\n## Other\n\nNot this section.\n"
+	seedMD(t, root, "knowledge/note.md", body)
+	r := memRegistry(t, root)
+	out, err := r.memoryFetch(`{"path":"knowledge/note.md","heading":"setup"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "## Setup") || !strings.Contains(out, "Do the setup steps here.") || !strings.Contains(out, "Nested detail stays.") {
+		t.Fatalf("section missing its body: %q", out)
+	}
+	if strings.Contains(out, "Not this section") || strings.Contains(out, "intro paragraph") {
+		t.Fatalf("section spilled: %q", out)
+	}
+	out, err = r.memoryFetch(`{"path":"knowledge/note.md","heading":"no-such-heading"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(out, `no heading matching "no-such-heading"; returning the whole file`) || !strings.Contains(out, "Not this section") || !strings.Contains(out, "intro paragraph") {
+		t.Fatalf("missing-heading fallback: %q", out)
+	}
+	out, err = r.memoryFetch(`{"path":"knowledge/note.md"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != body {
+		t.Fatalf("whole file changed: %q", out)
+	}
+}
+
 func TestMemorySearchNegationNote(t *testing.T) {
 	t.Setenv("MARBLE_MEMSEARCH_GATE", "advisory")
 	root := t.TempDir()

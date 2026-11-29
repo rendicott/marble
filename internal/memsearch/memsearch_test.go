@@ -484,6 +484,47 @@ func TestTermStatsAndDiscrimination(t *testing.T) {
 	}
 }
 
+func TestExcerptIsHeadingScopedAndLongerThanSnippet(t *testing.T) {
+	sentence := "The installer is signed so SmartScreen stays quiet."
+	// Thirty tokens of padding sit between the heading and the match, which
+	// is more than snippetTokens, so the FTS snippet cannot reach the heading.
+	padding := strings.Repeat("extra ", 30)
+	body := "# Guide\n\n## Azure Trusted Signing\n\n" + padding + sentence + "\n"
+	root := t.TempDir()
+	writeMD(t, root, "knowledge/signing.md", body)
+	ix := openIndex(t, root)
+	mustReindex(t, ix)
+	res := search(t, ix, "smartscreen", Options{})
+	if len(res.Hits) != 1 {
+		t.Fatalf("hits %+v", res.Hits)
+	}
+	ex := res.Hits[0].Excerpt
+	if !strings.Contains(ex, "Azure Trusted Signing") {
+		t.Fatalf("excerpt missing heading: %q", ex)
+	}
+	if !strings.Contains(ex, sentence) {
+		t.Fatalf("excerpt missing match sentence: %q", ex)
+	}
+	if len(ex) > ExcerptMaxChars {
+		t.Fatalf("excerpt len %d", len(ex))
+	}
+	var snip string
+	err := ix.sql.QueryRow(
+		`SELECT snippet(mem_fts, 3, '', '', '…', ?) FROM mem_fts WHERE mem_fts MATCH ? LIMIT 1`,
+		snippetTokens, `"smartscreen"`,
+	).Scan(&snip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snip = oneLine(snip)
+	if strings.Contains(snip, "Azure Trusted Signing") {
+		t.Fatalf("fixture: snippet already has the heading, so it is not a narrower window: %q", snip)
+	}
+	if len(ex) <= len(snip) {
+		t.Fatalf("excerpt (%d) not longer than snippet (%d): %q vs %q", len(ex), len(snip), ex, snip)
+	}
+}
+
 func TestParseDocHeadings(t *testing.T) {
 	text := "---\ntopic: \"Release Signing\"\ntags: [a]\n---\n\n# Top\n\n## Windows\n\n```sh\n# not a heading\n```\n\n### EV cert ###\n#nospace\n"
 	d := ParseDoc("knowledge/x.md", text)
