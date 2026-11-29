@@ -484,6 +484,28 @@ func TestTermStatsAndDiscrimination(t *testing.T) {
 	}
 }
 
+func TestPorterStemmingMatchesInflections(t *testing.T) {
+	root := t.TempDir()
+	// The document contains "signed" and not "signing". Porter must still find it.
+	writeMD(t, root, "knowledge/only.md", "signed")
+	ix := openIndex(t, root)
+	mustReindex(t, ix)
+	var ddl string
+	if err := ix.sql.QueryRow(`SELECT sql FROM sqlite_master WHERE name = 'mem_fts'`).Scan(&ddl); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ddl, "porter unicode61 remove_diacritics 2") {
+		t.Fatalf("tokenizer: %s", ddl)
+	}
+	res := search(t, ix, "signing", Options{})
+	if len(res.Hits) != 1 || res.Hits[0].Path != "knowledge/only.md" {
+		t.Fatalf("query signing: %+v", res.Hits)
+	}
+	if strings.Contains(strings.ToLower(res.Hits[0].Excerpt), "signing") {
+		t.Fatalf("fixture contained the query word: %q", res.Hits[0].Excerpt)
+	}
+}
+
 func TestExcerptIsHeadingScopedAndLongerThanSnippet(t *testing.T) {
 	sentence := "The installer is signed so SmartScreen stays quiet."
 	// Thirty tokens of padding sit between the heading and the match, which

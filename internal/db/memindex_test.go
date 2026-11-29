@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -68,6 +69,89 @@ func TestOpenMemIndexCreatesSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	s2.Close()
+}
+
+// TestMemIndexV1UpgradesToPorter builds a schema-v1 index the way v0.4.38
+// did (unicode61, no porter), inserts one document containing only "signed",
+// then opens it with this binary. The upgrade must re-stem that row so
+// "signing" matches, without rereading markdown.
+func TestMemIndexV1UpgradesToPorter(t *testing.T) {
+	root := t.TempDir()
+	s, err := sql.Open("sqlite", filepath.Join(root, MemIndexFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := []string{
+		`CREATE TABLE mem_index_meta (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			schema_version INTEGER NOT NULL,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			last_reindexed_at TEXT NOT NULL DEFAULT ''
+		)`,
+		`INSERT INTO mem_index_meta (id, schema_version, created_at, updated_at) VALUES (1, 1, 't', 't')`,
+		`CREATE TABLE mem_doc (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			path TEXT NOT NULL UNIQUE,
+			kind TEXT NOT NULL,
+			title TEXT NOT NULL DEFAULT '',
+			headings TEXT NOT NULL DEFAULT '',
+			body TEXT NOT NULL DEFAULT '',
+			size_bytes INTEGER NOT NULL DEFAULT 0,
+			mtime_unix INTEGER NOT NULL DEFAULT 0,
+			content_hash TEXT NOT NULL DEFAULT '',
+			indexed_at TEXT NOT NULL DEFAULT ''
+		)`,
+		`CREATE VIRTUAL TABLE mem_fts USING fts5(
+			path UNINDEXED, title, headings, body,
+			content='mem_doc', content_rowid='id',
+			tokenize='unicode61 remove_diacritics 2'
+		)`,
+		`CREATE TRIGGER mem_doc_ai AFTER INSERT ON mem_doc BEGIN
+			INSERT INTO mem_fts(rowid, path, title, headings, body)
+			VALUES (new.id, new.path, new.title, new.headings, new.body);
+		END`,
+	}
+	for _, q := range legacy {
+		if _, err := s.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Exec(`INSERT INTO mem_doc(path, kind, title, body) VALUES ('knowledge/only.md', 'knowledge', 'only', 'signed')`); err != nil {
+		t.Fatal(err)
+	}
+	var before int
+	if err := s.QueryRow(`SELECT count(*) FROM mem_fts WHERE mem_fts MATCH ?`, `"signing"`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if before != 0 {
+		t.Fatal("legacy tokenizer already stemmed; the fixture does not prove the upgrade")
+	}
+	s.Close()
+
+	s2, err := OpenMemIndex(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	ver, err := memIndexVersion(s2)
+	if err != nil || ver != 2 {
+		t.Fatalf("version %d err %v", ver, err)
+	}
+	var ddl string
+	if err := s2.QueryRow(`SELECT sql FROM sqlite_master WHERE name = 'mem_fts'`).Scan(&ddl); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ddl, "porter unicode61 remove_diacritics 2") {
+		t.Fatalf("tokenizer: %s", ddl)
+	}
+	var n int
+	if err := s2.QueryRow(`SELECT count(*) FROM mem_fts WHERE mem_fts MATCH ?`, `"signing"`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("signing matches after upgrade: %d", n)
+	}
 }
 
 func TestOpenMemIndexRefusesNewerSchema(t *testing.T) {

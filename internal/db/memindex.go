@@ -15,8 +15,10 @@ import (
 const MemIndexFile = "memory-index.db"
 
 // MemIndexSchemaVersion is the memory-index.db schema this binary writes.
-// v1: mem_doc + mem_fts (FTS5, external content on mem_doc) + sync triggers
-const MemIndexSchemaVersion = 1
+// v1: mem_doc + mem_fts (FTS5, external content on mem_doc) + sync triggers.
+// v2: mem_fts tokenizer is porter (stems inflections). The table is rebuilt
+// from mem_doc, whose body is the markdown text. marble.db is not touched.
+const MemIndexSchemaVersion = 2
 
 // MemIndexPath returns $MEMORY/memory-index.db.
 func MemIndexPath(memoryRoot string) string {
@@ -64,6 +66,8 @@ func OpenMemIndex(memoryRoot string) (*sql.DB, error) {
 		switch v {
 		case 0:
 			merr = migrateMemIndexV0toV1(sqlDB)
+		case 1:
+			merr = migrateMemIndexV1toV2(sqlDB)
 		default:
 			merr = fmt.Errorf("no migrator for memory index v%d → v%d", v, v+1)
 		}
@@ -127,27 +131,10 @@ func migrateMemIndexV0toV1(sqlDB *sql.DB) error {
 			indexed_at   TEXT NOT NULL DEFAULT ''
 		)`,
 		`CREATE INDEX IF NOT EXISTS mem_doc_kind ON mem_doc(kind)`,
-		`CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts USING fts5(
-			path UNINDEXED, title, headings, body,
-			content='mem_doc', content_rowid='id',
-			tokenize='unicode61 remove_diacritics 2'
-		)`,
-		`CREATE TRIGGER IF NOT EXISTS mem_doc_ai AFTER INSERT ON mem_doc BEGIN
-			INSERT INTO mem_fts(rowid, path, title, headings, body)
-			VALUES (new.id, new.path, new.title, new.headings, new.body);
-		END`,
-		`CREATE TRIGGER IF NOT EXISTS mem_doc_ad AFTER DELETE ON mem_doc BEGIN
-			INSERT INTO mem_fts(mem_fts, rowid, path, title, headings, body)
-			VALUES ('delete', old.id, old.path, old.title, old.headings, old.body);
-		END`,
-		// Only text columns re-index; a stat-only refresh (same hash, new
-		// mtime) leaves the inverted index alone.
-		`CREATE TRIGGER IF NOT EXISTS mem_doc_au AFTER UPDATE OF path, title, headings, body ON mem_doc BEGIN
-			INSERT INTO mem_fts(mem_fts, rowid, path, title, headings, body)
-			VALUES ('delete', old.id, old.path, old.title, old.headings, old.body);
-			INSERT INTO mem_fts(rowid, path, title, headings, body)
-			VALUES (new.id, new.path, new.title, new.headings, new.body);
-		END`,
+		memFTSCreate,
+		memDocAI,
+		memDocAD,
+		memDocAU,
 	}
 	for _, s := range stmts {
 		if _, err := tx.Exec(s); err != nil {
@@ -160,6 +147,66 @@ func migrateMemIndexV0toV1(sqlDB *sql.DB) error {
 		now, now,
 	); err != nil {
 		return fmt.Errorf("migrate memory index v1: %w", err)
+	}
+	return tx.Commit()
+}
+
+// FTS5 cannot change a tokenizer in place. v2 drops mem_fts, recreates it
+// with porter, and rebuilds from mem_doc. That re-stems every stored
+// document. The next markdown walk still skips unchanged files; it does not
+// have to, because the text mem_doc already holds is what gets stemmed.
+const (
+	memFTSCreate = `CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts USING fts5(
+			path UNINDEXED, title, headings, body,
+			content='mem_doc', content_rowid='id',
+			tokenize='porter unicode61 remove_diacritics 2'
+		)`
+	memDocAI = `CREATE TRIGGER IF NOT EXISTS mem_doc_ai AFTER INSERT ON mem_doc BEGIN
+			INSERT INTO mem_fts(rowid, path, title, headings, body)
+			VALUES (new.id, new.path, new.title, new.headings, new.body);
+		END`
+	memDocAD = `CREATE TRIGGER IF NOT EXISTS mem_doc_ad AFTER DELETE ON mem_doc BEGIN
+			INSERT INTO mem_fts(mem_fts, rowid, path, title, headings, body)
+			VALUES ('delete', old.id, old.path, old.title, old.headings, old.body);
+		END`
+	// Only text columns re-index; a stat-only refresh (same hash, new
+	// mtime) leaves the inverted index alone.
+	memDocAU = `CREATE TRIGGER IF NOT EXISTS mem_doc_au AFTER UPDATE OF path, title, headings, body ON mem_doc BEGIN
+			INSERT INTO mem_fts(mem_fts, rowid, path, title, headings, body)
+			VALUES ('delete', old.id, old.path, old.title, old.headings, old.body);
+			INSERT INTO mem_fts(rowid, path, title, headings, body)
+			VALUES (new.id, new.path, new.title, new.headings, new.body);
+		END`
+)
+
+func migrateMemIndexV1toV2(sqlDB *sql.DB) error {
+	tx, err := sqlDB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmts := []string{
+		`DROP TRIGGER IF EXISTS mem_doc_ai`,
+		`DROP TRIGGER IF EXISTS mem_doc_ad`,
+		`DROP TRIGGER IF EXISTS mem_doc_au`,
+		`DROP TABLE IF EXISTS mem_fts`,
+		memFTSCreate,
+		memDocAI,
+		memDocAD,
+		memDocAU,
+		`INSERT INTO mem_fts(mem_fts) VALUES('rebuild')`,
+	}
+	for _, s := range stmts {
+		if _, err := tx.Exec(s); err != nil {
+			return fmt.Errorf("migrate memory index v2: %w", err)
+		}
+	}
+	now := UTCNow()
+	if _, err := tx.Exec(
+		`UPDATE mem_index_meta SET schema_version = 2, updated_at = ? WHERE id = 1`,
+		now,
+	); err != nil {
+		return fmt.Errorf("migrate memory index v2: %w", err)
 	}
 	return tx.Commit()
 }
