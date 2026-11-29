@@ -52,6 +52,10 @@ func hitPaths(out string) []string {
 	}
 	var paths []string
 	for _, line := range strings.Split(out, "\n") {
+		// Policy notes share the ": " separator with hit lines.
+		if strings.HasPrefix(line, "low discrimination:") || strings.HasPrefix(line, "negation present") || strings.HasPrefix(line, "[degraded:") || strings.HasPrefix(line, "no heading matching") {
+			continue
+		}
 		if p, _, ok := strings.Cut(line, ": "); ok {
 			paths = append(paths, p)
 		}
@@ -259,6 +263,267 @@ func TestMemorySearchSummaryKeys(t *testing.T) {
 	}
 	if s, _ := docs[0]["score"].(float64); s >= 0 {
 		t.Fatalf("score %v", docs[0]["score"])
+	}
+}
+
+func TestMemorySearchRejectsSinceUntil(t *testing.T) {
+	root := t.TempDir()
+	seedMD(t, root, "knowledge/a.md", "# Kestrel\n\nkestrel nests")
+	r := memRegistry(t, root)
+	for _, args := range []string{
+		`{"query":"kestrel","since":"2026-01-01"}`,
+		`{"query":"kestrel","until":"2026-11-01T00:00:00.5Z"}`,
+		`{"query":"kestrel","since":"2020-01-01","until":"2026-01-01"}`,
+	} {
+		out, sum, err := r.memorySearch(args)
+		if err == nil || out != "" {
+			t.Fatalf("%s: want an error and no results, got %q err=%v", args, out, err)
+		}
+		if !strings.Contains(err.Error(), "since/until are not supported") || !strings.Contains(err.Error(), "daily/YYYY-MM-DD.md") {
+			t.Fatalf("error %v", err)
+		}
+		if sum == nil || sum.Hits != 0 || !sum.Empty || sum.Data["hit_count"] != 0 {
+			t.Fatalf("summary %+v", sum)
+		}
+		if sum.Data["docs"] == nil {
+			t.Fatal("rejected call returned no summary")
+		}
+	}
+	if sum := mustSummary(t, r, `{"query":"kestrel","since":"2026-01-01","until":"2026-02-01"}`); sum.Data["since"] != "2026-01-01" || sum.Data["until"] != "2026-02-01" {
+		t.Fatalf("rejected values not recorded: %+v", sum.Data)
+	}
+	// Blank values are absent, not a rejection.
+	out, sum := runSearch(t, r, map[string]any{"query": "kestrel", "since": "  ", "until": ""})
+	if !strings.Contains(out, "knowledge/a.md") || sum.Data["since"] != "  " {
+		t.Fatalf("blank since should still search: %q %+v", out, sum.Data["since"])
+	}
+}
+
+func mustSummary(t *testing.T, r *Registry, args string) *ResultSummary {
+	t.Helper()
+	_, sum, err := r.memorySearch(args)
+	if err == nil || sum == nil {
+		t.Fatalf("expected error with summary, err=%v", err)
+	}
+	return sum
+}
+
+func TestMemorySearchJunkFloorDropsWeakKeepsTitleHit(t *testing.T) {
+	root := t.TempDir()
+	for i := 0; i < 24; i++ {
+		seedMD(t, root, fmt.Sprintf("session/w%02d.md", i), "# Notes\n\ncommonterm commonterm commonterm filler text about the day.\n")
+	}
+	seedMD(t, root, "knowledge/rare.md", "# Other\n\nrareterm commonterm is the answer the search wanted.\n")
+	seedMD(t, root, "knowledge/title-weak.md", "# Commonterm\n\nunrelated filler about birds and trees and weather.\n")
+	r := memRegistry(t, root)
+	out, sum := runSearch(t, r, map[string]any{"query": "rareterm commonterm", "max_results": 15})
+	paths := hitPaths(out)
+	if !strings.Contains(strings.Join(paths, ","), "knowledge/rare.md") {
+		t.Fatalf("leader missing: %v\n%s", paths, out)
+	}
+	if !strings.Contains(strings.Join(paths, ","), "knowledge/title-weak.md") {
+		t.Fatalf("title hit dropped: %v\nleader=%v dropped=%v\n%s", paths, sum.Data["leader_score"], sum.Data["dropped_weak"], out)
+	}
+	for _, p := range paths {
+		if strings.HasPrefix(p, "session/w") {
+			t.Fatalf("weak body hit kept: %v\nleader=%v", paths, sum.Data["leader_score"])
+		}
+	}
+	if asInt(sum.Data["dropped_weak"]) < 1 {
+		t.Fatalf("dropped_weak %v", sum.Data["dropped_weak"])
+	}
+	leader, ok := sum.Data["leader_score"].(float64)
+	if !ok {
+		t.Fatalf("leader_score %T %v", sum.Data["leader_score"], sum.Data["leader_score"])
+	}
+	// The kept title hit has to be one the floor would have dropped on score
+	// alone, otherwise this passes without exercising title_hit.
+	var titleScore float64
+	var foundScore bool
+	for _, doc := range sum.Data["docs"].([]map[string]interface{}) {
+		if doc["path"] == "knowledge/title-weak.md" {
+			titleScore, _ = doc["score"].(float64)
+			foundScore = true
+		}
+	}
+	if !foundScore {
+		t.Fatal("title doc missing from summary")
+	}
+	if titleScore <= leader*junkFactor {
+		t.Fatalf("title hit score %v is inside the floor (leader %v); fixture does not prove title_hit is kept", titleScore, leader)
+	}
+}
+
+func TestMemorySearchGateAdvisoryDoesNotCap(t *testing.T) {
+	t.Setenv("MARBLE_MEMSEARCH_GATE", "advisory")
+	root := t.TempDir()
+	for i := 0; i < 12; i++ {
+		seedMD(t, root, fmt.Sprintf("knowledge/n%02d.md", i), "# Notes\n\nalpha beta appears in every note here.\n")
+	}
+	r := memRegistry(t, root)
+	out, sum := runSearch(t, r, map[string]any{"query": "alpha beta", "max_results": 10})
+	if !strings.HasPrefix(out, "low discrimination: no term is distinctive (") || !strings.Contains(out, "add a specific name.") {
+		t.Fatalf("note missing: %q", out)
+	}
+	paths := searchPaths(out)
+	if len(paths) <= gateCapBase {
+		t.Fatalf("advisory capped at %d: %v", len(paths), paths)
+	}
+	if sum.Data["would_gate"] != true || sum.Data["gate_mode"] != "advisory" || sum.Data["gate_reason"] == "" {
+		t.Fatalf("gate telemetry %+v", sum.Data)
+	}
+	if sum.Hits != len(paths) {
+		t.Fatalf("summary hits %d paths %d", sum.Hits, len(paths))
+	}
+}
+
+func TestMemorySearchGateCapKeepsTitleHit(t *testing.T) {
+	t.Setenv("MARBLE_MEMSEARCH_GATE", "cap")
+	root := t.TempDir()
+	for i := 0; i < 15; i++ {
+		seedMD(t, root, fmt.Sprintf("session/a%02d.md", i), "# Notes\n\nalpha beta alpha beta alpha beta in the body only.\n")
+	}
+	// A long title still contains the query, so title_hit is set, but length
+	// normalisation pushes it to the bottom of an otherwise flat list. A cap
+	// of 3 without the title-hit union would drop it.
+	filler := strings.Repeat("fillerword ", 400)
+	seedMD(t, root, "session/zzz-title.md", "# Alpha beta "+filler+"\n\nunrelated prose about weather.\n")
+	r := memRegistry(t, root)
+	out, sum := runSearch(t, r, map[string]any{"query": "alpha beta", "max_results": 10})
+	paths := searchPaths(out)
+	if sum.Data["would_gate"] != true || sum.Data["gate_mode"] != "cap" {
+		t.Fatalf("gate %+v", sum.Data)
+	}
+	if len(paths) > gateCapMax {
+		t.Fatalf("cap let %d through: %v", len(paths), paths)
+	}
+	if len(paths) < 1 {
+		t.Fatalf("cap returned nothing: %q", out)
+	}
+	foundTitle := false
+	for _, p := range paths {
+		if p == "session/zzz-title.md" {
+			foundTitle = true
+		}
+	}
+	if !foundTitle {
+		t.Fatalf("title hit missing from capped results: %v\n%s", paths, out)
+	}
+	// The non-title page stays at 3; the title hit is the union on top.
+	nonTitle := 0
+	for _, p := range paths {
+		if p != "session/zzz-title.md" {
+			nonTitle++
+		}
+	}
+	if nonTitle > gateCapBase {
+		t.Fatalf("non-title hits %d: %v", nonTitle, paths)
+	}
+	uncapped, err := r.MemIndex.Search(memsearch.BuildQuery("alpha beta"), memsearch.Options{Max: 25})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rank := -1
+	for i, h := range uncapped.Hits {
+		if h.Path == "session/zzz-title.md" {
+			rank = i
+			if !h.TitleHit {
+				t.Fatal("fixture title doc is not a title hit")
+			}
+		}
+	}
+	if rank < gateCapBase {
+		t.Fatalf("fixture no longer ranks the title hit below the cap (rank %d); the union is untested", rank)
+	}
+}
+
+func TestMemorySearchNoScoreBandWhenNotDistinctive(t *testing.T) {
+	t.Setenv("MARBLE_MEMSEARCH_GATE", "off")
+	root := t.TempDir()
+	for i := 0; i < 12; i++ {
+		seedMD(t, root, fmt.Sprintf("knowledge/n%02d.md", i), "# Notes\n\nalpha beta appears in every note here.\n")
+	}
+	seedMD(t, root, "knowledge/rare.md", "# Kestrel\n\nkestrel nests on the cliff and nowhere else.\n")
+	r := memRegistry(t, root)
+	out, sum := runSearch(t, r, map[string]any{"query": "alpha beta"})
+	for _, band := range []string{"[strong]", "[partial]", "[weak]"} {
+		if strings.Contains(out, band) {
+			t.Fatalf("band %s printed on a flat query: %q", band, out)
+		}
+	}
+	if sum.Data["would_gate"] != true {
+		t.Fatalf("would_gate %+v", sum.Data["would_gate"])
+	}
+	// off is telemetry only: no note, no cap.
+	if strings.Contains(out, "low discrimination") {
+		t.Fatalf("off mode printed a note: %q", out)
+	}
+	// A distinctive query still carries a band. Bands are how a good query
+	// is allowed to look confident.
+	out, sum = runSearch(t, r, map[string]any{"query": "kestrel"})
+	if strings.Contains(out, "[strong]") || strings.Contains(out, "[partial]") || strings.Contains(out, "[weak]") {
+		docs := sum.Data["docs"].([]map[string]interface{})
+		if len(docs) != 1 || docs[0]["score_norm"] == nil {
+			t.Fatalf("band without score_norm: %+v", docs)
+		}
+	} else {
+		t.Fatalf("distinctive query printed no band: %q", out)
+	}
+	if sum.Data["would_gate"] != false {
+		t.Fatalf("kestrel should be distinctive: %+v", sum.Data["would_gate"])
+	}
+	// Spread is logged and never printed.
+	if _, ok := sum.Data["score_spread"]; !ok {
+		t.Fatal("no score_spread")
+	}
+	if _, ok := sum.Data["plateau"]; !ok {
+		t.Fatal("no plateau")
+	}
+	if strings.Contains(out, "plateau") || strings.Contains(out, "score_spread") {
+		t.Fatalf("spread leaked into text: %q", out)
+	}
+}
+
+func searchPaths(out string) []string {
+	if out == "no matches" {
+		return nil
+	}
+	var paths []string
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "low discrimination:") || strings.HasPrefix(line, "negation present") || strings.HasPrefix(line, "[degraded:") {
+			continue
+		}
+		p, _, ok := strings.Cut(line, ": ")
+		if !ok || !strings.Contains(p, "/") {
+			continue
+		}
+		paths = append(paths, p)
+	}
+	return paths
+}
+
+func TestMemorySearchNegationNote(t *testing.T) {
+	t.Setenv("MARBLE_MEMSEARCH_GATE", "advisory")
+	root := t.TempDir()
+	seedMD(t, root, "knowledge/a.md", "# Signing\n\nThe package was not signed.\n")
+	r := memRegistry(t, root)
+	out, sum := runSearch(t, r, map[string]any{"query": "not signed"})
+	if !sum.Data["negations_present"].(bool) {
+		t.Fatalf("negations_present %+v", sum.Data["negations_present"])
+	}
+	if !strings.Contains(out, `negation present ("not") but the index cannot express NOT — verify the results.`) {
+		t.Fatalf("note missing: %q", out)
+	}
+	dropped, _ := sum.Data["stopwords_dropped"].([]string)
+	for _, d := range dropped {
+		if d == "not" {
+			t.Fatalf("not was dropped: %v", dropped)
+		}
+	}
+	t.Setenv("MARBLE_MEMSEARCH_GATE", "off")
+	out, sum = runSearch(t, r, map[string]any{"query": "not signed"})
+	if !sum.Data["negations_present"].(bool) || strings.Contains(out, "negation present") {
+		t.Fatalf("off mode should keep the flag and hide the note: %q %+v", out, sum.Data["negations_present"])
 	}
 }
 

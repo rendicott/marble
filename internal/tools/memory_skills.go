@@ -3,6 +3,7 @@ package tools
 import (
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,27 @@ import (
 
 	"github.com/rendicott/marble/internal/memsearch"
 )
+
+// junkFactor is the relative junk-tail floor. bm25 is negative and more
+// negative is better, so a hit is kept when score <= leader * junkFactor.
+// Absolute cutoffs are not comparable across queries; this one is a fraction
+// of the best hit. The leader is always kept, and so is every title hit.
+const junkFactor = 0.35
+
+const (
+	scoreBandStrong  = 0.60
+	scoreBandPartial = 0.30
+	// gateCapBase is the cap mode page. gateCapMax is the ceiling once every
+	// title hit has been unioned back in — a plain top-3 hid title hits that
+	// ranked 4th and 11th in incident B.
+	gateCapBase = 3
+	gateCapMax  = 5
+)
+
+// sinceUntilRejected is the error for the arguments memory_search used to
+// accept and ignore. An error, not a note: a note above an unchanged page is
+// what the time-bisection loop treated as "narrow further".
+const sinceUntilRejected = "since/until are not supported: the memory index carries no time filter, and these arguments were previously accepted and silently ignored. Remove them. To narrow by date, rely on daily/YYYY-MM-DD.md paths or fetch the file and check its date front matter."
 
 type memSearchArgs struct {
 	Query      string   `json:"query"`
@@ -58,14 +80,64 @@ func (r *Registry) memorySearch(argsJSON string) (string, *ResultSummary, error)
 	if strings.TrimSpace(a.Query) == "" {
 		return "", nil, fmt.Errorf("query is required")
 	}
+	if strings.TrimSpace(a.Since) != "" || strings.TrimSpace(a.Until) != "" {
+		// Record the rejected values and return no hits. ok=0 in the tool log.
+		return "", timeRejectedSummary(a), fmt.Errorf("%s", sinceUntilRejected)
+	}
 	out, sum, err := r.runMemorySearch(a)
-	if err == nil && sum != nil && sum.Data["degraded"] == true {
+	if err != nil {
+		return out, sum, err
+	}
+	if sum != nil && sum.Data["degraded"] == true {
 		// Say so in the text as well as the log row: an unranked answer, or
 		// "no matches" from a walk that may have stopped early, must not
 		// read like a ranked one.
 		out = memSearchDegradedNote + "\n" + out
 	}
-	return out, sum, err
+	out = prependSearchNotes(out, a, sum)
+	return out, sum, nil
+}
+
+// memSearchGateMode reads MARBLE_MEMSEARCH_GATE. The default is advisory:
+// a low-discrimination query is labelled and still returned in full.
+func memSearchGateMode() string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("MARBLE_MEMSEARCH_GATE"))) {
+	case "off":
+		return "off"
+	case "cap":
+		return "cap"
+	default:
+		return "advisory"
+	}
+}
+
+func timeRejectedSummary(a memSearchArgs) *ResultSummary {
+	scope := strings.ToLower(strings.TrimSpace(a.Scope))
+	if scope == "" {
+		scope = "all"
+	}
+	tags := append([]string{}, a.Tags...)
+	if tags == nil {
+		tags = []string{}
+	}
+	return &ResultSummary{
+		Hits:  0,
+		Empty: true,
+		Data: map[string]interface{}{
+			"query":       a.Query,
+			"scope":       scope,
+			"max_results": memsearch.ClampMaxResults(a.MaxResults),
+			"tags":        tags,
+			"since":       a.Since,
+			"until":       a.Until,
+			"engine":      "fts5",
+			"degraded":    false,
+			"empty":       true,
+			"hit_count":   0,
+			"hits":        0,
+			"docs":        []map[string]interface{}{},
+		},
+	}
 }
 
 const memSearchDegradedNote = "[degraded: memory index unavailable; unranked linear scan, may miss documents late in the tree]"
@@ -95,6 +167,7 @@ func (r *Registry) runMemorySearch(a memSearchArgs) (string, *ResultSummary, err
 		indexed  int
 		rejected int
 	)
+	mode := memSearchGateMode()
 	data := map[string]interface{}{
 		"query":             a.Query,
 		"scope":             scope,
@@ -110,6 +183,20 @@ func (r *Registry) runMemorySearch(a memSearchArgs) (string, *ResultSummary, err
 		"reindexed":         false,
 		"index_age_sec":     int64(-1),
 		"degraded":          false,
+		"rung":              "",
+		"relaxed":           false,
+		"ladder_queries":    0,
+		"dropped_weak":      0,
+		"leader_score":      0.0,
+		"term_df":           map[string]any{},
+		"max_idf":           0.0,
+		"mean_idf":          0.0,
+		"would_gate":        false,
+		"gate_reason":       "",
+		"gate_mode":         mode,
+		"score_spread":      0.0,
+		"plateau":           false,
+		"negations_present": len(q.Negations) > 0,
 	}
 	finish := func() (string, *ResultSummary, error) {
 		ms := time.Since(started).Milliseconds()
@@ -164,12 +251,59 @@ func (r *Registry) runMemorySearch(a memSearchArgs) (string, *ResultSummary, err
 		return finish()
 	}
 	scanned, indexed, rejected = res.DocsInScope, res.DocsIndexed, res.Rejected
-	for _, h := range res.Hits {
-		hits = append(hits, fmt.Sprintf("%s: …%s…", h.Path, h.Excerpt))
+	if res.MatchExpr != "" {
+		data["match_expr"] = res.MatchExpr
+	}
+	data["rung"] = res.Rung
+	data["relaxed"] = res.Relaxed
+	data["ladder_queries"] = res.LadderQueries
+	maxIDF, meanIDF, _, distinctive := memsearch.Discrimination(res.TermStats)
+	data["max_idf"] = maxIDF
+	data["mean_idf"] = meanIDF
+	data["term_df"] = termDFMap(res.TermStats)
+	wouldGate := len(q.Terms) > 0 && !distinctive
+	data["would_gate"] = wouldGate
+	if wouldGate {
+		data["gate_reason"] = "no term is distinctive"
+	}
+
+	ranked := res.Hits
+	// Cap mode has to see past the page: incident B's answer was a title hit
+	// at rank 11, which a top-3 slice would have dropped before the union.
+	if mode == "cap" && wouldGate && a.MaxResults < memsearch.MaxMaxResults {
+		wider, werr := ix.Search(q, memsearch.Options{Scope: scope, Max: memsearch.MaxMaxResults, Tags: a.Tags})
+		if werr == nil {
+			ranked = wider.Hits
+		}
+	}
+	kept, droppedWeak, leader := applyJunkFloor(ranked)
+	data["dropped_weak"] = droppedWeak
+	data["leader_score"] = leader
+	switch {
+	case mode == "cap" && wouldGate:
+		kept = applyGateCap(kept)
+		if a.MaxResults > 0 && len(kept) > a.MaxResults {
+			kept = preferTitleCap(kept, a.MaxResults)
+		}
+	case len(kept) > a.MaxResults:
+		kept = preferTitleCap(kept, a.MaxResults)
+	}
+	spread, plateau := scoreSpread(kept)
+	data["score_spread"] = spread
+	data["plateau"] = plateau
+	showBand := distinctive
+	for _, h := range kept {
+		norm := scoreNorm(h.Score, res.TermStats)
+		line := h.Path + ": " + h.Excerpt
+		if showBand {
+			line = h.Path + ": " + scoreBand(norm) + " " + h.Excerpt
+		}
+		hits = append(hits, line)
 		docs = append(docs, map[string]interface{}{
 			"path":           h.Path,
 			"kind":           h.Kind,
 			"score":          h.Score,
+			"score_norm":     norm,
 			"title_hit":      h.TitleHit,
 			"matched_phrase": h.MatchedPhrase,
 			"matched_tokens": h.MatchedTerms,
@@ -177,6 +311,231 @@ func (r *Registry) runMemorySearch(a memSearchArgs) (string, *ResultSummary, err
 		})
 	}
 	return finish()
+}
+
+func termDFMap(stats []memsearch.TermStat) map[string]any {
+	out := map[string]any{}
+	for _, st := range stats {
+		out[st.Term] = map[string]any{
+			"df":    st.DF,
+			"share": st.Share,
+			"idf":   st.IDF,
+		}
+	}
+	return out
+}
+
+func scoreNorm(score float64, stats []memsearch.TermStat) float64 {
+	var sum float64
+	for _, st := range stats {
+		sum += st.IDF
+	}
+	if sum <= 0 {
+		return 0
+	}
+	n := math.Abs(score) / sum
+	if n > 1 {
+		return 1
+	}
+	return n
+}
+
+func scoreBand(norm float64) string {
+	switch {
+	case norm >= scoreBandStrong:
+		return "[strong]"
+	case norm >= scoreBandPartial:
+		return "[partial]"
+	default:
+		return "[weak]"
+	}
+}
+
+// scoreSpread is (|top1| - |topN|) / |top1| over the returned hits.
+// plateau is a spread under 10%. Both are telemetry only.
+func scoreSpread(hits []memsearch.Hit) (float64, bool) {
+	if len(hits) == 0 {
+		return 0, false
+	}
+	best := math.Abs(hits[0].Score)
+	worst := best
+	for _, h := range hits[1:] {
+		a := math.Abs(h.Score)
+		if a > best {
+			best = a
+		}
+		if a < worst {
+			worst = a
+		}
+	}
+	if best == 0 {
+		return 0, true
+	}
+	spread := (best - worst) / best
+	return spread, spread < 0.10
+}
+
+// applyJunkFloor drops hits that are weak relative to the best score.
+// The leader and every title hit stay. It does not apply max_results.
+func applyJunkFloor(hits []memsearch.Hit) (kept []memsearch.Hit, dropped int, leader float64) {
+	if len(hits) == 0 {
+		return hits, 0, 0
+	}
+	leader = hits[0].Score
+	for _, h := range hits[1:] {
+		if h.Score < leader {
+			leader = h.Score
+		}
+	}
+	cutoff := leader * junkFactor
+	for _, h := range hits {
+		if h.TitleHit || h.Score <= leader || h.Score <= cutoff {
+			kept = append(kept, h)
+			continue
+		}
+		dropped++
+	}
+	return kept, dropped, leader
+}
+
+// preferTitleCap trims to max without discarding a title hit to make room
+// for a non-title hit. Title hits beyond max are still dropped.
+func preferTitleCap(hits []memsearch.Hit, max int) []memsearch.Hit {
+	if max <= 0 || len(hits) <= max {
+		return hits
+	}
+	titlesLeft := 0
+	for _, h := range hits {
+		if h.TitleHit {
+			titlesLeft++
+		}
+	}
+	if titlesLeft > max {
+		titlesLeft = max
+	}
+	out := make([]memsearch.Hit, 0, max)
+	takenTitles := 0
+	for _, h := range hits {
+		if len(out) >= max {
+			break
+		}
+		if h.TitleHit {
+			out = append(out, h)
+			takenTitles++
+			continue
+		}
+		if max-len(out) > titlesLeft-takenTitles {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// applyGateCap keeps the first gateCapBase hits and then every title hit
+// that fell below that line, up to gateCapMax.
+func applyGateCap(hits []memsearch.Hit) []memsearch.Hit {
+	if len(hits) <= gateCapBase {
+		return hits
+	}
+	out := append([]memsearch.Hit{}, hits[:gateCapBase]...)
+	seen := map[string]bool{}
+	for _, h := range out {
+		seen[h.Path] = true
+	}
+	for _, h := range hits {
+		if len(out) >= gateCapMax {
+			break
+		}
+		if h.TitleHit && !seen[h.Path] {
+			out = append(out, h)
+			seen[h.Path] = true
+		}
+	}
+	return out
+}
+
+func prependSearchNotes(out string, a memSearchArgs, sum *ResultSummary) string {
+	if sum == nil || sum.Data == nil {
+		return out
+	}
+	mode, _ := sum.Data["gate_mode"].(string)
+	if mode != "advisory" && mode != "cap" {
+		return out
+	}
+	if sum.Data["would_gate"] == true {
+		if note := lowDiscriminationNote(sum.Data["term_df"], sum.Data["docs_indexed"]); note != "" {
+			out = note + "\n" + out
+		}
+	}
+	if sum.Data["negations_present"] == true {
+		q := memsearch.BuildQuery(a.Query)
+		if note := negationNote(q.Negations); note != "" {
+			out = out + "\n" + note
+		}
+	}
+	return out
+}
+
+func lowDiscriminationNote(termDF any, indexed any) string {
+	m, ok := termDF.(map[string]any)
+	if !ok || len(m) == 0 {
+		return ""
+	}
+	n := asInt(indexed)
+	worstTerm := ""
+	worstShare := -1.0
+	worstDF := 0
+	for term, raw := range m {
+		st, _ := raw.(map[string]any)
+		share := asFloat(st["share"])
+		if share > worstShare {
+			worstShare = share
+			worstTerm = term
+			worstDF = asInt(st["df"])
+		}
+	}
+	if worstTerm == "" {
+		return ""
+	}
+	pct := worstShare * 100
+	return fmt.Sprintf("low discrimination: no term is distinctive (%q in %d/%d notes, %.0f%%); add a specific name.", worstTerm, worstDF, n, pct)
+}
+
+func negationNote(negs []string) string {
+	if len(negs) == 0 {
+		return ""
+	}
+	quoted := make([]string, len(negs))
+	for i, n := range negs {
+		quoted[i] = fmt.Sprintf("%q", n)
+	}
+	return fmt.Sprintf("negation present (%s) but the index cannot express NOT — verify the results.", strings.Join(quoted, ", "))
+}
+
+func asInt(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	default:
+		return 0
+	}
+}
+
+func asFloat(v any) float64 {
+	switch n := v.(type) {
+	case float64:
+		return n
+	case float32:
+		return float64(n)
+	case int:
+		return float64(n)
+	default:
+		return 0
+	}
 }
 
 // memoryIndex returns the search index, opening $MEMORY/memory-index.db on

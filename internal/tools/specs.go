@@ -493,13 +493,11 @@ func allSpecs() []model.ToolSpec {
 					"keep_last_n": map[string]interface{}{"type": "integer"},
 				},
 			}),
-		spec("memory_search", "Search agent memory (session/daily/knowledge) by keywords, time, tags.",
+		spec("memory_search", "Search agent memory (session/daily/knowledge) by keywords and tags. There is no time filter; do not pass since or until.",
 			map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
 					"query":       map[string]interface{}{"type": "string"},
-					"since":       map[string]interface{}{"type": "string"},
-					"until":       map[string]interface{}{"type": "string"},
 					"tags":        map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
 					"scope":       map[string]interface{}{"type": "string"},
 					"max_results": map[string]interface{}{"type": "integer"},
