@@ -120,22 +120,24 @@ func timeRejectedSummary(a memSearchArgs) *ResultSummary {
 	if tags == nil {
 		tags = []string{}
 	}
+	q := memsearch.BuildQuery(a.Query)
 	return &ResultSummary{
 		Hits:  0,
 		Empty: true,
 		Data: map[string]interface{}{
-			"query":       a.Query,
-			"scope":       scope,
-			"max_results": memsearch.ClampMaxResults(a.MaxResults),
-			"tags":        tags,
-			"since":       a.Since,
-			"until":       a.Until,
-			"engine":      "fts5",
-			"degraded":    false,
-			"empty":       true,
-			"hit_count":   0,
-			"hits":        0,
-			"docs":        []map[string]interface{}{},
+			"query":             a.Query,
+			"scope":             scope,
+			"max_results":       memsearch.ClampMaxResults(a.MaxResults),
+			"tags":              tags,
+			"since":             a.Since,
+			"until":             a.Until,
+			"engine":            "fts5",
+			"degraded":          false,
+			"empty":             true,
+			"hit_count":         0,
+			"hits":              0,
+			"docs":              []map[string]interface{}{},
+			"query_fingerprint": queryFingerprint(q.Terms, scope, tags),
 		},
 	}
 }
@@ -197,6 +199,7 @@ func (r *Registry) runMemorySearch(a memSearchArgs) (string, *ResultSummary, err
 		"score_spread":      0.0,
 		"plateau":           false,
 		"negations_present": len(q.Negations) > 0,
+		"query_fingerprint": queryFingerprint(terms, scope, tags),
 	}
 	finish := func() (string, *ResultSummary, error) {
 		ms := time.Since(started).Milliseconds()

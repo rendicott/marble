@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
+
+	"github.com/rendicott/marble/internal/memsearch"
 )
 
 // ADR-0022 long-turn efficiency: anti-repeat, escalate lock, sleep block, eval demotion.
@@ -175,6 +178,23 @@ func normalizeArgsForFingerprint(name, argsJSON string) string {
 		return name
 	case "computer_browser_snapshot", "computer_browser_tabs":
 		return name
+	case "memory_search":
+		// Semantic identity: sorted content terms, scope, sorted tags.
+		// since, until, max_results, and query word order are not part of it,
+		// so a time-bisection of one query collapses to one fingerprint.
+		q, _ := m["query"].(string)
+		scope, _ := m["scope"].(string)
+		var tags []string
+		switch tv := m["tags"].(type) {
+		case []any:
+			for _, item := range tv {
+				if s, ok := item.(string); ok {
+					tags = append(tags, s)
+				}
+			}
+		}
+		bq := memsearch.BuildQuery(q)
+		return queryFingerprint(bq.Terms, scope, tags)
 	}
 	b, err := json.Marshal(m)
 	if err != nil {
@@ -186,6 +206,36 @@ func normalizeArgsForFingerprint(name, argsJSON string) string {
 		return "#" + hex.EncodeToString(sum[:12])
 	}
 	return s
+}
+
+// queryFingerprint is the semantic identity of a memory_search.
+// Content terms are lowercased and sorted, scope is lowercased, tags are
+// lowercased and sorted, and the join is a 12-hex sha256 prefix.
+// since, until, max_results, and term order are ignored.
+func queryFingerprint(terms []string, scope string, tags []string) string {
+	ts := make([]string, 0, len(terms))
+	for _, t := range terms {
+		t = strings.ToLower(strings.TrimSpace(t))
+		if t != "" {
+			ts = append(ts, t)
+		}
+	}
+	sort.Strings(ts)
+	scope = strings.ToLower(strings.TrimSpace(scope))
+	if scope == "" || scope == "all" {
+		scope = "all"
+	}
+	tg := make([]string, 0, len(tags))
+	for _, t := range tags {
+		t = strings.ToLower(strings.TrimSpace(t))
+		if t != "" {
+			tg = append(tg, t)
+		}
+	}
+	sort.Strings(tg)
+	raw := strings.Join(ts, "\x00") + "\n" + scope + "\n" + strings.Join(tg, "\x00")
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:6])
 }
 
 func collapseWS(s string) string {

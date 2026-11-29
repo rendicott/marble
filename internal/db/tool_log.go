@@ -155,13 +155,17 @@ type ToolLogStats struct {
 }
 
 // ToolCallLogStats aggregates every row matching tool and since.
-// ConsecutiveSameArgs counts a call whose args_json equals the previous
+// ConsecutiveSameArgs counts a call whose identity equals the previous
 // call in the same session (within the filtered set, ordered by seq).
+// Identity is data.query_fingerprint when the summary carries one, and
+// args_json otherwise. args_json is stored raw either way: a memory_search
+// that only jitters since/until is one query, and a row from before
+// fingerprints still compares its arguments.
 // EmptyResultRate is the fraction of rows whose summary JSON has empty=true.
 // TimeoutCount is how many rows contain the substring "timed_out":true in
 // result_summary_json, which is what encoding/json writes for a bool.
-// DistinctQueryRate is distinct (session, args_json) pairs over CallCount:
-// 1.0 means no call repeated its arguments within a session, 1/6 is six
+// DistinctQueryRate is distinct (session, identity) pairs over CallCount:
+// 1.0 means no call repeated its query within a session, 1/6 is six
 // identical searches. 0 when there are no rows.
 // TopDocs are the ten paths most often listed under data.docs.
 func (d *DB) ToolCallLogStats(tool, since string) (ToolLogStats, error) {
@@ -215,12 +219,13 @@ func (d *DB) ToolCallLogStats(tool, since string) (ToolLogStats, error) {
 		for _, p := range paths {
 			docCounts[p]++
 		}
-		if seen[row.SessionID] && prevArgs[row.SessionID] == row.ArgsJSON {
+		id := callIdentity(row.ArgsJSON, row.ResultSummaryJSON)
+		if seen[row.SessionID] && prevArgs[row.SessionID] == id {
 			st.ConsecutiveSameArgs++
 		}
 		seen[row.SessionID] = true
-		prevArgs[row.SessionID] = row.ArgsJSON
-		distinct[[2]string{row.SessionID, row.ArgsJSON}] = true
+		prevArgs[row.SessionID] = id
+		distinct[[2]string{row.SessionID, id}] = true
 	}
 	if err := rows.Err(); err != nil {
 		return st, err
@@ -281,6 +286,31 @@ func scanToolCallLog(s toolLogScanner) (ToolCallLog, error) {
 		row.HitCount = &v
 	}
 	return row, nil
+}
+
+// callIdentity prefers the semantic query fingerprint logged on
+// memory_search. Rows without one keep comparing args_json.
+func callIdentity(argsJSON, summaryJSON string) string {
+	if fp := summaryQueryFingerprint(summaryJSON); fp != "" {
+		return "fp\x00" + fp
+	}
+	return "args\x00" + argsJSON
+}
+
+func summaryQueryFingerprint(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var body struct {
+		Data struct {
+			QueryFingerprint string `json:"query_fingerprint"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(raw), &body); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(body.Data.QueryFingerprint)
 }
 
 func summaryEmptyAndDocs(raw string) (bool, []string) {

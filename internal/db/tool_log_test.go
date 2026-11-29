@@ -230,6 +230,63 @@ func summaryJSON(empty bool, hits int, paths ...string) string {
 	return string(b)
 }
 
+func TestConsecutiveSameArgsUsesFingerprint(t *testing.T) {
+	d, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	sum := func(fp string) string {
+		b, err := json.Marshal(map[string]any{
+			"hits":  1,
+			"empty": false,
+			"data": map[string]any{
+				"query_fingerprint": fp,
+				"docs":              []map[string]string{{"path": "session/a.md"}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	// Same query, three argument strings: word order and an until that
+	// bisects. args_json is not equal. The fingerprint is.
+	rows := []ToolCallLog{
+		{SessionID: "s1", TS: "2026-11-28T19:16:01Z", ToolName: "memory_search", OK: 1,
+			ArgsJSON: `{"query":"mcp server internet","until":"2026-11-01T00:00:00.5Z"}`, ResultSummaryJSON: sum("aabbccddeeff")},
+		{SessionID: "s1", TS: "2026-11-28T19:16:02Z", ToolName: "memory_search", OK: 1,
+			ArgsJSON: `{"query":"internet server mcp","until":"2026-11-01T00:00:00.25Z","max_results":10}`, ResultSummaryJSON: sum("aabbccddeeff")},
+		{SessionID: "s1", TS: "2026-11-28T19:16:03Z", ToolName: "memory_search", OK: 1,
+			ArgsJSON: `{"query":"MCP internet server","since":"2020-01-01"}`, ResultSummaryJSON: sum("aabbccddeeff")},
+		{SessionID: "s1", TS: "2026-11-28T19:16:04Z", ToolName: "memory_search", OK: 1,
+			ArgsJSON: `{"query":"azure trusted signing"}`, ResultSummaryJSON: sum("112233445566")},
+	}
+	for _, row := range rows {
+		if err := d.InsertToolCallLog(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The stored arguments stay raw.
+	listed, err := d.ListToolCallLogs("s1", "memory_search", "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 4 || listed[0].ArgsJSON != rows[3].ArgsJSON {
+		t.Fatalf("args rewritten: %+v", listed)
+	}
+	st, err := d.ToolCallLogStats("memory_search", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ConsecutiveSameArgs != 2 {
+		t.Fatalf("consecutive_same_args %d want 2 (the until jitter must count)", st.ConsecutiveSameArgs)
+	}
+	if st.DistinctQueryRate != 0.5 {
+		t.Fatalf("distinct_query_rate %v want 0.5", st.DistinctQueryRate)
+	}
+}
+
 func TestToolLogStatsDistinctQueryRate(t *testing.T) {
 	d, err := Open(t.TempDir())
 	if err != nil {

@@ -533,6 +533,54 @@ func TestMemoryFetchHeadingSection(t *testing.T) {
 	}
 }
 
+func TestQueryFingerprintIgnoresTimeAndOrder(t *testing.T) {
+	a := queryFingerprint(memsearch.BuildQuery("MCP Server internet").Terms, "all", []string{"Ops", "net"})
+	b := queryFingerprint(memsearch.BuildQuery("internet server mcp").Terms, "ALL", []string{"net", "ops"})
+	if a != b {
+		t.Fatalf("order and case changed the fingerprint: %s vs %s", a, b)
+	}
+	if len(a) != 12 {
+		t.Fatalf("fingerprint %q", a)
+	}
+	if queryFingerprint(memsearch.BuildQuery("mcp server internet").Terms, "session", []string{"ops", "net"}) == a {
+		t.Fatal("scope was ignored")
+	}
+	if queryFingerprint(memsearch.BuildQuery("mcp server internet").Terms, "", []string{"other"}) == a {
+		t.Fatal("tags were ignored")
+	}
+	// "" and "all" are the same search. since, until, and max_results are not.
+	fp1 := ToolFingerprint("memory_search", `{"query":"mcp server internet","since":"2026-01-01","until":"2026-02-01","max_results":10}`)
+	fp2 := ToolFingerprint("memory_search", `{"query":"internet MCP server","until":"2026-11-01T00:00:00.0001Z","max_results":3,"scope":"all"}`)
+	if fp1 != fp2 {
+		t.Fatalf("fingerprint not stable:\n%s\n%s", fp1, fp2)
+	}
+	if ToolFingerprint("memory_search", `{"query":"mcp server internet","scope":"daily"}`) == fp1 {
+		t.Fatal("daily scope matched all")
+	}
+
+	r := &Registry{}
+	tc := &TurnContext{}
+	out := "knowledge/a.md: the same page"
+	args := []string{
+		`{"query":"mcp server internet","until":"2026-11-01T00:00:00.5Z"}`,
+		`{"query":"internet server mcp","until":"2026-11-01T00:00:00.25Z","max_results":25}`,
+		`{"query":"MCP internet server","since":"2020-01-01"}`,
+	}
+	for i, argsJSON := range args {
+		got := r.noteRepeat("memory_search", argsJSON, out, tc)
+		if i < 2 && strings.Contains(got, "identical call") {
+			t.Fatalf("call %d noted too early: %q", i+1, got)
+		}
+		if i == 2 && !strings.Contains(got, "identical call #3") {
+			t.Fatalf("third call: %q", got)
+		}
+	}
+	// A different scope is a different query, even with the same words.
+	if got := r.noteRepeat("memory_search", `{"query":"mcp server internet","scope":"knowledge"}`, out, tc); strings.Contains(got, "identical call") {
+		t.Fatalf("different scope treated as a repeat: %q", got)
+	}
+}
+
 func TestMemorySearchNegationNote(t *testing.T) {
 	t.Setenv("MARBLE_MEMSEARCH_GATE", "advisory")
 	root := t.TempDir()
