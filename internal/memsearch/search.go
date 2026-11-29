@@ -23,10 +23,16 @@ const (
 	// than many, and each one costs prompt tokens.
 	MaxMaxResults = 25
 	// snippetTokens is the excerpt window around the best body match.
+	// Heading-scoped excerpts fall back to this when no match position is found.
 	snippetTokens = 20
 	// tagScanLimit is how many ranked rows are read when a tag filter will
 	// discard some of them after the query.
 	tagScanLimit = 1000
+	// ladderGoodEnough is the hit count at which a relaxation rung is
+	// specific enough to stop widening. The ladder runs AND, then
+	// all-but-one, then OR, and stops at the first rung with at least this
+	// many hits.
+	ladderGoodEnough = 3
 )
 
 // ClampMaxResults applies the default and the 1..25 range.
@@ -62,10 +68,15 @@ type Hit struct {
 
 // Result is a ranked search outcome plus what the caller logs.
 type Result struct {
-	Hits        []Hit
-	DocsInScope int
-	DocsIndexed int
-	Rejected    int // dropped by the tag filter
+	Hits          []Hit
+	DocsInScope   int
+	DocsIndexed   int
+	Rejected      int    // dropped by the tag filter
+	Rung          string // "and", "all-but-one", or "or"
+	Relaxed       bool   // Rung != "and"
+	LadderQueries int    // MATCH queries the ladder ran
+	MatchExpr     string // expression of the rung that supplied the hits
+	TermStats     []TermStat
 }
 
 func scopeKind(scope string) string {
@@ -76,8 +87,10 @@ func scopeKind(scope string) string {
 	return s
 }
 
-// Search ranks documents for q. Phrase matches come first, each group in
-// bm25 order (ORDER BY score ASC, because bm25 is negative). A query with no
+// Search ranks documents for q. A relaxation ladder runs AND, then
+// all-but-one (drop the lowest-IDF term), then OR, and stops at the first
+// rung that returns at least ladderGoodEnough hits. Phrase matches stay
+// first inside that result; the phrase is not a gate. A query with no
 // content terms returns no hits; there is no unranked fallback here.
 func (ix *Index) Search(q Query, opt Options) (Result, error) {
 	var res Result
@@ -91,45 +104,98 @@ func (ix *Index) Search(q Query, opt Options) (Result, error) {
 	if len(q.Terms) == 0 {
 		return res, nil
 	}
-	limit := max
+	stats, err := ix.TermStats(q.Terms)
+	if err != nil {
+		return res, err
+	}
+	res.TermStats = stats
+
+	fetch := max
+	if fetch < ladderGoodEnough {
+		fetch = ladderGoodEnough
+	}
 	if len(opt.Tags) > 0 {
-		limit = tagScanLimit
+		fetch = tagScanLimit
 	}
-	seen := map[string]bool{}
-	add := func(expr string, phrase bool) error {
-		if len(res.Hits) >= max {
-			return nil
-		}
-		hits, err := ix.query(expr, kind, limit)
-		if err != nil {
-			return err
-		}
-		for _, h := range hits {
-			if len(res.Hits) >= max {
-				break
-			}
-			if seen[h.Path] {
-				continue
-			}
-			seen[h.Path] = true
-			if len(opt.Tags) > 0 && !hasTags(h.body, opt.Tags) {
-				res.Rejected++
-				continue
-			}
-			h.MatchedPhrase = phrase
-			h.MatchedTerms = matchedTerms(q.Terms, h.Title, h.headings, h.body)
-			h.TitleHit = titleHit(q.Terms, h.Title)
-			res.Hits = append(res.Hits, h.Hit)
-		}
-		return nil
-	}
+
+	phraseSet := map[string]bool{}
 	if q.Phrase != "" {
-		if err := add(q.Phrase, true); err != nil {
+		ph, err := ix.query(q.Phrase, kind, fetch)
+		if err != nil {
 			return res, err
 		}
+		for _, h := range ph {
+			phraseSet[h.Path] = true
+		}
 	}
-	if err := add(q.Expr, false); err != nil {
-		return res, err
+
+	type rung struct {
+		name string
+		expr string
+	}
+	rungs := []rung{{name: "and", expr: q.AndExpr()}}
+	if len(q.Terms) >= 2 {
+		if expr := q.AllButOneExpr(lowestIDFTerm(q.Terms, stats)); expr != "" {
+			rungs = append(rungs, rung{name: "all-but-one", expr: expr})
+		}
+	}
+	if or := q.OrExpr(); or != "" {
+		rungs = append(rungs, rung{name: "or", expr: or})
+	}
+
+	var chosen []rawHit
+	chosenName := "and"
+	chosenExpr := q.AndExpr()
+	seenExpr := map[string]bool{}
+	for _, rg := range rungs {
+		if rg.expr == "" || seenExpr[rg.expr] {
+			continue
+		}
+		seenExpr[rg.expr] = true
+		hits, err := ix.query(rg.expr, kind, fetch)
+		if err != nil {
+			return res, err
+		}
+		res.LadderQueries++
+		chosen = hits
+		chosenName = rg.name
+		chosenExpr = rg.expr
+		kept := 0
+		for _, h := range hits {
+			if len(opt.Tags) > 0 && !hasTags(h.body, opt.Tags) {
+				continue
+			}
+			kept++
+		}
+		if kept >= ladderGoodEnough {
+			break
+		}
+	}
+	res.Rung = chosenName
+	res.Relaxed = chosenName != "and"
+	res.MatchExpr = chosenExpr
+
+	var phraseFirst []rawHit
+	var rest []rawHit
+	for _, h := range chosen {
+		if phraseSet[h.Path] {
+			h.MatchedPhrase = true
+			phraseFirst = append(phraseFirst, h)
+		} else {
+			rest = append(rest, h)
+		}
+	}
+	for _, h := range append(phraseFirst, rest...) {
+		if len(res.Hits) >= max {
+			break
+		}
+		if len(opt.Tags) > 0 && !hasTags(h.body, opt.Tags) {
+			res.Rejected++
+			continue
+		}
+		h.MatchedTerms = matchedTerms(q.Terms, h.Title, h.headings, h.body)
+		h.TitleHit = titleHit(q.Terms, h.Title)
+		res.Hits = append(res.Hits, h.Hit)
 	}
 	return res, nil
 }

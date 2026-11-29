@@ -284,6 +284,206 @@ func TestReindexBudgetResumes(t *testing.T) {
 	}
 }
 
+func TestQueryBuilderNoDuplicateLastTerm(t *testing.T) {
+	q := BuildQuery("alpha beta gamma")
+	if q.Expr != `"alpha" OR "beta" OR "gamma"*` {
+		t.Fatalf("expr %s", q.Expr)
+	}
+	if strings.Count(q.Expr, `"gamma"`) != 1 {
+		t.Fatalf("last term emitted more than once: %s", q.Expr)
+	}
+	if strings.Contains(q.Expr, `"gamma" OR "gamma"*`) || strings.Contains(q.Expr, `"gamma"* OR`) {
+		t.Fatalf("duplicate last term: %s", q.Expr)
+	}
+	// Word order must not change the set of phrases, only which term is the prefix.
+	rev := BuildQuery("gamma beta alpha")
+	if rev.Expr != `"gamma" OR "beta" OR "alpha"*` {
+		t.Fatalf("reversed expr %s", rev.Expr)
+	}
+}
+
+func TestQueryBuilderPreservesNegations(t *testing.T) {
+	words := []string{"not", "no", "never", "without", "except", "unless", "cannot", "nor", "none"}
+	q := BuildQuery("the " + strings.Join(words, " ") + " signing")
+	got := map[string]bool{}
+	for _, term := range q.Terms {
+		got[term] = true
+	}
+	for _, w := range words {
+		if !got[w] {
+			t.Fatalf("%q dropped from terms: %+v", w, q)
+		}
+		for _, d := range q.Dropped {
+			if d == w {
+				t.Fatalf("%q listed as a stopword: %+v", w, q.Dropped)
+			}
+		}
+		if !strings.Contains(q.Expr, `"`+w+`"`) {
+			t.Fatalf("%q not in expr %s", w, q.Expr)
+		}
+	}
+	if !got["signing"] {
+		t.Fatalf("content term missing: %+v", q.Terms)
+	}
+	if len(q.Negations) != len(words) {
+		t.Fatalf("negations %+v", q.Negations)
+	}
+	// Quoted, so FTS5 NOT is not an operator.
+	if strings.Contains(q.Expr, " NOT ") {
+		t.Fatalf("bare NOT in %s", q.Expr)
+	}
+}
+
+func TestQueryBuilderLadderAndBeforeOr(t *testing.T) {
+	q := BuildQuery("red blue")
+	if q.AndExpr() != `"red" AND "blue"*` {
+		t.Fatalf("and expr %s", q.AndExpr())
+	}
+	if q.OrExpr() != `"red" OR "blue"*` {
+		t.Fatalf("or expr %s", q.OrExpr())
+	}
+	if q.AllButOneExpr("red") != `"blue"*` {
+		t.Fatalf("all-but-one %s", q.AllButOneExpr("red"))
+	}
+
+	root := t.TempDir()
+	for i := 0; i < 3; i++ {
+		writeMD(t, root, fmt.Sprintf("knowledge/both-%d.md", i), "red blue together")
+	}
+	for i := 0; i < 50; i++ {
+		writeMD(t, root, fmt.Sprintf("session/red-%02d.md", i), "red only here")
+	}
+	ix := openIndex(t, root)
+	mustReindex(t, ix)
+
+	res := search(t, ix, "red blue", Options{})
+	if res.Rung != "and" || res.Relaxed || res.LadderQueries != 1 || len(res.Hits) != 3 {
+		t.Fatalf("and rung should stop at the 3 co-occurrences: %+v hits=%d", res, len(res.Hits))
+	}
+	for _, h := range res.Hits {
+		if !strings.Contains(h.Path, "both-") {
+			t.Fatalf("or-only doc leaked into and rung: %+v", res.Hits)
+		}
+	}
+
+	// Two co-occurrences is short of the ladder's enough-count, so the next
+	// rung drops the common term and keeps the rarer one.
+	if err := os.Remove(filepath.Join(root, "knowledge", "both-2.md")); err != nil {
+		t.Fatal(err)
+	}
+	writeMD(t, root, "knowledge/blue-only-a.md", "blue alone")
+	writeMD(t, root, "knowledge/blue-only-b.md", "blue alone too")
+	mustReindex(t, ix)
+	res = search(t, ix, "red blue", Options{})
+	if res.Rung != "all-but-one" || !res.Relaxed || len(res.Hits) < ladderGoodEnough {
+		t.Fatalf("all-but-one: rung=%s relaxed=%v hits=%d expr=%s", res.Rung, res.Relaxed, len(res.Hits), res.MatchExpr)
+	}
+	for _, h := range res.Hits {
+		if strings.Contains(h.Path, "red-") {
+			t.Fatalf("common-only doc returned on all-but-one: %+v", res.Hits)
+		}
+	}
+
+	// No document contains both terms: the ladder reaches OR.
+	root2 := t.TempDir()
+	for i := 0; i < 10; i++ {
+		writeMD(t, root2, fmt.Sprintf("session/r%d.md", i), "red paint")
+	}
+	writeMD(t, root2, "knowledge/b.md", "blue paint")
+	ix2 := openIndex(t, root2)
+	mustReindex(t, ix2)
+	res = search(t, ix2, "red blue", Options{Max: 5})
+	if res.Rung != "or" || !res.Relaxed || len(res.Hits) == 0 {
+		t.Fatalf("or rung: %+v hits=%d", res, len(res.Hits))
+	}
+	if res.LadderQueries < 2 {
+		t.Fatalf("ladder_queries %d", res.LadderQueries)
+	}
+	if z := search(t, ix2, "zzzzqqqq", Options{}); len(z.Hits) != 0 || z.Rung == "" {
+		t.Fatalf("empty query should be zero hits, got %+v", z)
+	}
+}
+
+func TestTermStatsAndDiscrimination(t *testing.T) {
+	root := t.TempDir()
+	for i := 0; i < 10; i++ {
+		writeMD(t, root, fmt.Sprintf("knowledge/c%d.md", i), "commonword appears in every note")
+	}
+	writeMD(t, root, "knowledge/rare.md", "commonword and rareword together")
+	ix := openIndex(t, root)
+	mustReindex(t, ix)
+
+	stats, err := ix.TermStats([]string{"commonword", "rareword"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stats) != 2 || stats[0].N != 11 {
+		t.Fatalf("stats %+v", stats)
+	}
+	byTerm := map[string]TermStat{}
+	for _, st := range stats {
+		byTerm[st.Term] = st
+	}
+	// Brute-force df from mem_doc, the check that MATCH counts the same rows.
+	for _, term := range []string{"commonword", "rareword"} {
+		var brute int
+		err := ix.sql.QueryRow(`SELECT COUNT(*) FROM mem_doc WHERE instr(lower(body), ?) > 0`, term).Scan(&brute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := byTerm[term]
+		if st.DF != brute {
+			t.Fatalf("%s df %d brute %d", term, st.DF, brute)
+		}
+		wantShare := float64(st.DF) / float64(st.N)
+		if st.Share != wantShare {
+			t.Fatalf("%s share %v want %v", term, st.Share, wantShare)
+		}
+		wantIDF := ftsIDF(st.N, st.DF)
+		if st.IDF != wantIDF {
+			t.Fatalf("%s idf %v want %v", term, st.IDF, wantIDF)
+		}
+	}
+	if byTerm["commonword"].DF != 11 || byTerm["rareword"].DF != 1 {
+		t.Fatalf("df %+v", byTerm)
+	}
+	// commonword is in every doc, so FTS5 clamps its IDF.
+	if byTerm["commonword"].IDF != 1e-6 {
+		t.Fatalf("common idf %v", byTerm["commonword"].IDF)
+	}
+
+	maxIDF, meanIDF, minShare, distinctive := Discrimination(stats)
+	if !distinctive || minShare != byTerm["rareword"].Share {
+		t.Fatalf("rare term should be distinctive: max=%v mean=%v min=%v ok=%v", maxIDF, meanIDF, minShare, distinctive)
+	}
+	if maxIDF != byTerm["rareword"].IDF {
+		t.Fatalf("max idf %v", maxIDF)
+	}
+	wantMean := (byTerm["commonword"].IDF + byTerm["rareword"].IDF) / 2
+	if meanIDF != wantMean {
+		t.Fatalf("mean %v want %v", meanIDF, wantMean)
+	}
+
+	onlyCommon, err := ix.TermStats([]string{"commonword"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, commonDistinct := Discrimination(onlyCommon)
+	if commonDistinct {
+		t.Fatalf("a term in every note is not distinctive: %+v", onlyCommon)
+	}
+	if onlyCommon[0].Share < DiscriminationShare {
+		t.Fatalf("fixture share %v should be above %v", onlyCommon[0].Share, DiscriminationShare)
+	}
+	// The IDF cutoff comes from N. It is not a hardcoded constant.
+	if IDFThreshold(11) != ftsIDFFloat(11, DiscriminationShare*11) {
+		t.Fatalf("threshold %v", IDFThreshold(11))
+	}
+	if _, _, _, ok := Discrimination(nil); ok {
+		t.Fatal("empty stats are not distinctive")
+	}
+}
+
 func TestParseDocHeadings(t *testing.T) {
 	text := "---\ntopic: \"Release Signing\"\ntags: [a]\n---\n\n# Top\n\n## Windows\n\n```sh\n# not a heading\n```\n\n### EV cert ###\n#nospace\n"
 	d := ParseDoc("knowledge/x.md", text)
