@@ -122,6 +122,26 @@ func (m *Manager) SetContext(c ContextConfig) error {
 	return Save(path, cfg)
 }
 
+// SetLimits updates the live subprocess timeout window and persists agent_process.json.
+// clampTimeout reads m.cfg under mu on each launch, so the new cap applies to later
+// RunSync and StartBackground calls. A launch already inside context.WithTimeout keeps
+// the deadline it started with.
+func (m *Manager) SetLimits(l Limits) error {
+	if m == nil {
+		return fmt.Errorf("agents unavailable")
+	}
+	if err := ValidateLimits(l); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.cfg.DefaultTimeoutSec = l.DefaultTimeoutSec
+	m.cfg.MaxTimeoutSec = l.MaxTimeoutSec
+	cfg := m.cfg
+	path := ConfigPath(m.memRoot)
+	m.mu.Unlock()
+	return Save(path, cfg)
+}
+
 // SystemAgentsEnabled reports whether system sessions may call agents.
 func (m *Manager) SystemAgentsEnabled() bool {
 	return m.Config().SystemAgentsEnabled

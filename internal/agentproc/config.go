@@ -84,6 +84,44 @@ type ContextConfig struct {
 	MaxChars int      `json:"max_chars"`
 }
 
+// Inclusive bounds for default_timeout_sec and max_timeout_sec.
+const (
+	minAgentTimeoutSec = 60
+	maxAgentTimeoutSec = 7200
+)
+
+// Limits is the subprocess wall-clock window stored in agent_process.json.
+type Limits struct {
+	DefaultTimeoutSec int `json:"default_timeout_sec"`
+	MaxTimeoutSec     int `json:"max_timeout_sec"`
+}
+
+// ValidateLimits checks a timeout window. Zero and negative values are rejected
+// with the legal range in the error. Both fields must be 60..7200, and
+// MaxTimeoutSec must be at least DefaultTimeoutSec.
+func ValidateLimits(l Limits) error {
+	if err := validateTimeoutField("default_timeout_sec", l.DefaultTimeoutSec); err != nil {
+		return err
+	}
+	if err := validateTimeoutField("max_timeout_sec", l.MaxTimeoutSec); err != nil {
+		return err
+	}
+	if l.MaxTimeoutSec < l.DefaultTimeoutSec {
+		return fmt.Errorf("max_timeout_sec %d must be >= default_timeout_sec %d", l.MaxTimeoutSec, l.DefaultTimeoutSec)
+	}
+	return nil
+}
+
+func validateTimeoutField(name string, sec int) error {
+	if sec <= 0 {
+		return fmt.Errorf("%s %d rejected: valid range is %d..%d", name, sec, minAgentTimeoutSec, maxAgentTimeoutSec)
+	}
+	if sec < minAgentTimeoutSec || sec > maxAgentTimeoutSec {
+		return fmt.Errorf("%s %d rejected: valid range is %d..%d", name, sec, minAgentTimeoutSec, maxAgentTimeoutSec)
+	}
+	return nil
+}
+
 // DriverConfig configures one harness CLI.
 type DriverConfig struct {
 	Enabled             bool              `json:"enabled"`

@@ -650,7 +650,7 @@ func allSpecs() []model.ToolSpec {
 					},
 					"timeout_sec": map[string]interface{}{
 						"type":        "integer",
-						"description": "Wall timeout seconds (default from agent_process.json, often 900)",
+						"description": "Wall timeout seconds. Default 900s (default_timeout_sec in agent_process.json). Bounded by max_timeout_sec from that file, which is configurable up to 7200. A value above the configured max is clamped to max_timeout_sec and does not error.",
 					},
 					"model": map[string]interface{}{
 						"type":        "string",
