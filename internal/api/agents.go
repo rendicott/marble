@@ -21,6 +21,8 @@ func (s *Server) handleAgentsSettings(w http.ResponseWriter, r *http.Request) {
 		s.agentsDetect(w, r)
 	case path == "agents/context" && r.Method == http.MethodPut:
 		s.agentsPutContext(w, r)
+	case path == "agents/limits" && r.Method == http.MethodPut:
+		s.agentsPutLimits(w, r)
 	case path == "agents/presets" && r.Method == http.MethodPost:
 		s.agentsCreatePreset(w, r)
 	case strings.HasPrefix(path, "agents/presets/"):
@@ -100,6 +102,29 @@ func (s *Server) agentsGet(w http.ResponseWriter, r *http.Request) {
 		"drivers": db.KnownAgentDrivers,
 		"caps":    caps,
 	})
+}
+
+// agentsPutLimits serves PUT /api/settings/agents/limits.
+// Operator auth only: the path is not in isPublicPath. The body is
+// {"default_timeout_sec":N,"max_timeout_sec":N}. The response is the agents
+// document, whose caps reflect the saved window.
+func (s *Server) agentsPutLimits(w http.ResponseWriter, r *http.Request) {
+	if s.Tools == nil || s.Tools.Agents == nil {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	var body agentproc.Limits
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	if err := s.Tools.Agents.SetLimits(body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	u := auth.UserFromContext(r.Context())
+	auth.LogAction("settings_agents_limits", fmt.Sprintf("default=%d max=%d", body.DefaultTimeoutSec, body.MaxTimeoutSec), u)
+	s.agentsGet(w, r)
 }
 
 func (s *Server) agentsPutContext(w http.ResponseWriter, r *http.Request) {

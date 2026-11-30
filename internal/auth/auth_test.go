@@ -8,6 +8,35 @@ import (
 	"time"
 )
 
+func TestAgentsLimitsEndpointAuth(t *testing.T) {
+	for _, p := range []string{
+		"/api/settings/agents",
+		"/api/settings/agents/limits",
+		"/api/settings/agents/context",
+		"/api/agents/limits",
+	} {
+		if isPublicPath(p) {
+			t.Fatalf("%s must not be a public path", p)
+		}
+	}
+	store := NewSessionStore()
+	m := &Manager{
+		Mode:   "google",
+		Store:  store,
+		Google: &Google{Allowlist: map[string]struct{}{"a@b.com": {}}},
+	}
+	h := m.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/settings/agents/limits", nil)
+	req.Header.Set("Accept", "application/json")
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated PUT /api/settings/agents/limits want 401 got %d", rr.Code)
+	}
+}
+
 func TestSearchPathStaysOperatorAuth(t *testing.T) {
 	if isPublicPath("/api/sessions/search") {
 		t.Fatal("GET /api/sessions/search must not be a public path")
