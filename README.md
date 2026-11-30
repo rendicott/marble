@@ -4,7 +4,19 @@
 
 > **MVP status.** Marble is intentionally minimal. A process-wide CLI model is always available as fallback; additional models live in a **Settings catalog** (per-session + optional cron pin). Optional **Google OAuth** allowlist (shared full-admin sessions) and a **single writer** per memory directory. Expect sharp edges; design decisions live in [`adr/`](adr/).
 
-## What's new in v0.4.40
+## What's new in v0.4.41
+
+Highlights since **[v0.4.40](https://github.com/rendicott/marble/releases/tag/v0.4.40)**. No schema change. `marble.db` stays at schema **v16**.
+
+### Workspace explorer file picker
+
+The workspace file explorer (ADR-0004) already uploaded by drag-and-drop. On a touch device, or when a drag is awkward, there was no way to choose a file. The toolbar now has an **Upload** button beside Refresh.
+
+- **Pick any file type.** The control is a normal file input with no `accept` filter, so csv, xlsx, parquet, zip, and other extensions can be chosen. Upload still goes to the open folder through the same path as a drop. The server accepts any type and any extension and enforces only the **50 MiB** per-file cap.
+- **Drag-and-drop is unchanged.** Dropping files on the dialog still uploads them into the current folder.
+- **Binaries are for the shell, not `file_read`.** `file_read` requires valid UTF-8, so an uploaded xlsx, parquet file, or archive is not readable that way. The bytes are on disk, and `shell_execute` and `computer_exec` can read them. An uploaded spreadsheet can be processed with `python3` and openpyxl, or with the harness's own tooling.
+
+### Earlier — v0.4.40
 
 Highlights since **[v0.4.39](https://github.com/rendicott/marble/releases/tag/v0.4.39)**. No schema change. `marble.db` stays at schema **v16**.
 
@@ -1118,7 +1130,7 @@ Notable ADRs:
 
 ## Releases
 
-GitHub Actions builds **precompiled** binaries on version tags (`v*`). Latest tagged: **[v0.4.40](https://github.com/rendicott/marble/releases/tag/v0.4.40)**.
+GitHub Actions builds **precompiled** binaries on version tags (`v*`). Latest tagged: **[v0.4.41](https://github.com/rendicott/marble/releases/tag/v0.4.41)**.
 
 Desktop peer binaries are published from the peer repo: **[marble-desktop-peer releases](https://github.com/rendicott/marble-desktop-peer/releases)** (latest **[v0.2.2](https://github.com/rendicott/marble-desktop-peer/releases/tag/v0.2.2)** — region capture).
 
