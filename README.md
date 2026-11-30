@@ -4,7 +4,20 @@
 
 > **MVP status.** Marble is intentionally minimal. A process-wide CLI model is always available as fallback; additional models live in a **Settings catalog** (per-session + optional cron pin). Optional **Google OAuth** allowlist (shared full-admin sessions) and a **single writer** per memory directory. Expect sharp edges; design decisions live in [`adr/`](adr/).
 
-## What's new in v0.4.39
+## What's new in v0.4.40
+
+Highlights since **[v0.4.39](https://github.com/rendicott/marble/releases/tag/v0.4.39)**. No schema change. `marble.db` stays at schema **v16**.
+
+### Subprocess timeout limits are a setting
+
+Operators change the `call_agent_process` wall-clock window while the harness is running. The values land in `$MEMORY/agent_process.json` and the live manager. The next subprocess launch reads them. A launch already in progress keeps the deadline it started with.
+
+- **PUT `/api/settings/agents/limits`** with `{"default_timeout_sec":900,"max_timeout_sec":3600}`. Each value must be from 60 to 7200, and `max_timeout_sec` must be at least `default_timeout_sec`. Zero and negative values are rejected with that range in the error. The response is the agents document; `caps.default_timeout_sec` and `caps.max_timeout_sec` are the saved window. The route sits with the other agent settings routes and requires an operator session.
+- **The next launch uses the new cap.** `RunSync` and `StartBackground` clamp through `max_timeout_sec` at start time. A `timeout_sec` above the cap is reduced to the cap. It does not fail the call. Omitted `timeout_sec` uses `default_timeout_sec` (shipped default 900). The cap itself ships at 1800 and can be raised as far as 7200.
+- **Settings → Agents** shows the current default and max next to the other caps. This page's editor for those two numbers is still to come; the write path today is the PUT above.
+- **`call_agent_process` `timeout_sec`** tells the model the same bound: default 900s, capped by `max_timeout_sec` from `agent_process.json`, configurable up to 7200, and clamped when the request exceeds the cap.
+
+### Earlier — v0.4.39
 
 Highlights since **[v0.4.38](https://github.com/rendicott/marble/releases/tag/v0.4.38)**. `marble.db` stays at schema **v16**. The memory index (`$MEMORY/memory-index.db`) moves to schema **v2**. Opening an older index rebuilds its search table from the markdown text already stored in it. You can still delete the file; the next start or search rebuilds it from the trees. State export does not copy it.
 
@@ -1105,7 +1118,7 @@ Notable ADRs:
 
 ## Releases
 
-GitHub Actions builds **precompiled** binaries on version tags (`v*`). Latest tagged: **[v0.4.29](https://github.com/rendicott/marble/releases/tag/v0.4.29)**.
+GitHub Actions builds **precompiled** binaries on version tags (`v*`). Latest tagged: **[v0.4.40](https://github.com/rendicott/marble/releases/tag/v0.4.40)**.
 
 Desktop peer binaries are published from the peer repo: **[marble-desktop-peer releases](https://github.com/rendicott/marble-desktop-peer/releases)** (latest **[v0.2.2](https://github.com/rendicott/marble-desktop-peer/releases/tag/v0.2.2)** — region capture).
 
