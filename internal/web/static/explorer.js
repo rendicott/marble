@@ -15,6 +15,7 @@
     editor: document.getElementById("fs-editor"),
     meta: document.getElementById("fs-meta"),
     refresh: document.getElementById("fs-refresh"),
+    topActions: document.querySelector("#fs-modal .fs-top-actions"),
     save: document.getElementById("fs-save"),
     close: document.getElementById("fs-close"),
     hidden: document.getElementById("fs-hidden"),
@@ -556,6 +557,34 @@
     hideMenu();
     setDirty(false);
   }
+
+  // File picker for touch and for when a drag is awkward. No accept
+  // filter: unapproved types (csv, xlsx, parquet, zip) must be choosable.
+  // display:none stays clickable via input.click() in current browsers.
+  const uploadInput = document.createElement("input");
+  uploadInput.type = "file";
+  uploadInput.multiple = true;
+  uploadInput.style.display = "none";
+  const uploadBtn = document.createElement("button");
+  uploadBtn.type = "button";
+  uploadBtn.className = "icon-btn";
+  uploadBtn.title = "Upload files into this folder";
+  uploadBtn.textContent = "Upload";
+  if (els.topActions && els.refresh) {
+    els.topActions.insertBefore(uploadInput, els.refresh);
+    els.topActions.insertBefore(uploadBtn, uploadInput);
+  }
+  uploadBtn.addEventListener("click", () => uploadInput.click());
+  uploadInput.addEventListener("change", () => {
+    const files = uploadInput.files;
+    // Reset only after uploadFiles settles. A 409 overwrite reuses this
+    // FileList, and clearing the input empties it.
+    uploadFiles(files, false)
+      .catch((err) => alert(err.message))
+      .finally(() => {
+        uploadInput.value = "";
+      });
+  });
 
   // events
   els.openBtn.addEventListener("click", () => openModal().catch((e) => alert(e.message)));
