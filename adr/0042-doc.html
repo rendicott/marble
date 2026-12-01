@@ -1,0 +1,954 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Marble · ADR-0042</title>
+  <link rel="stylesheet" href="doc-kit.css" />
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="mark"></span>
+      <span>Marble · ADR-0042</span>
+      <span class="status proposed">Proposed</span>
+    </div>
+    <nav class="toc">
+      <a href="index.html">Index</a>
+      <a href="0042-memory-search-query-discrimination.md">Markdown</a>
+      <a href="0041-doc.html">← 0041</a>
+    </nav>
+  </header>
+  <main>
+    <article class="doc">
+<h1 id="adr-0042-memory_search-query-discrimination-reject-what-is-ignored-relax-before-widening-say-when-a-query-carries-no-signal">ADR-0042: memory_search Query Discrimination — Reject What Is Ignored, Relax Before Widening, Say When a Query Carries No Signal</h1>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Value</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Status</strong></td>
+<td><strong>Proposed</strong> (2026-11-29) — needs the operator&rsquo;s decision on §5 and the open questions</td>
+</tr>
+<tr>
+<td><strong>Date</strong></td>
+<td>2026-11-29</td>
+</tr>
+<tr>
+<td><strong>Author</strong></td>
+<td>—</td>
+</tr>
+<tr>
+<td><strong>Deciders</strong></td>
+<td>Project owner</td>
+</tr>
+<tr>
+<td><strong>Tags</strong></td>
+<td>tools, memory, search, fts5, bm25, telemetry, thrash, no-schema-change</td>
+</tr>
+<tr>
+<td><strong>Extends</strong></td>
+<td>ADR-0002 (session memory), ADR-0005 (tools &amp; agent loop), ADR-0022 (long-turn efficiency / thrash rails), ADR-0031 (subprocess context — <code>MemoryHits</code>)</td>
+</tr>
+<tr>
+<td><strong>Design note</strong></td>
+<td><code>adr-0042-brief.md</code> (operator workspace) — the measurements, the research survey, and the seven-step plan this ADR reviews. This ADR accepts some steps, changes others, and rejects one; §10 lists every difference.</td>
+</tr>
+<tr>
+<td><strong>Evidence</strong></td>
+<td>Two sessions on rini, 2026-11-28, from <code>tool_call_log</code> (schema v16). <strong>A</strong> (pre-FTS5): 33 <code>memory_search</code> calls in 32 s, 100 % saturated, 0 answering documents. <strong>B</strong> (post-FTS5, v0.4.38): <strong>101</strong> calls, <strong>86 of them one query</strong> bisecting a <code>since</code>/<code>until</code> window down to 2⁻¹⁸ s, 165,777 result chars (≈ 41k tokens), 10 hits every call, answer found only after the agent abandoned the tool. Term statistics from rini&rsquo;s live 545-document index.</td>
+</tr>
+<tr>
+<td><strong>Code references</strong></td>
+<td><code>file:line</code> citations verified against <code>ff1551c</code>, 2026-11-29. Line numbers will drift; the named symbols are the durable reference. FTS5 behaviour is cited from the SQLite 3.41.2 amalgamation compiled into <code>modernc.org/sqlite v1.28.0</code> (<code>fts5Bm25GetData</code>, <code>fts5Bm25Function</code>).</td>
+</tr>
+</tbody>
+</table>
+<h2 id="context">Context</h2>
+<h3 id="incident-a-the-walk-that-never-reached-the-answer-fixed-in-v0438">Incident A — the walk that never reached the answer (fixed in v0.4.38)</h3>
+<p>Session <code>0whdf247x5</code>, 2026-11-28T09:39:31–09:40:03Z, linear search.</p>
+<table>
+<thead>
+<tr>
+<th>Metric</th>
+<th>Value</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>memory_search</code> calls</td>
+<td>33 in 32 s</td>
+</tr>
+<tr>
+<td>Calls returning exactly <code>max_results</code></td>
+<td>33 / 33 (100 % saturated)</td>
+</tr>
+<tr>
+<td>Result chars into the prompt</td>
+<td>47,124 (≈ 11.8k tokens)</td>
+</tr>
+<tr>
+<td>Distinct docs returned</td>
+<td>77</td>
+</tr>
+<tr>
+<td>Docs that answered the question</td>
+<td><strong>0</strong></td>
+</tr>
+<tr>
+<td>Deepest file the walk opened</td>
+<td>#26 of 223 (11 % of the store)</td>
+</tr>
+</tbody>
+</table>
+<p>The three answering documents (<code>session/0wgd6wmss3.md</code>, <code>0wggw9ty7a.md</code>, <code>0wghsjyc0c.md</code>, all
+mentioning &ldquo;Azure Trusted Signing&rdquo;) sort at 183, 193 and 196 of 223. The old walk
+(<code>memorySearchLinear</code>, <code>internal/tools/memory_skills.go:215</code>) ran <code>session</code> first, matched any
+single <code>strings.Fields</code> token by <code>strings.Contains</code>, and returned <code>fmt.Errorf("done")</code> at
+<code>len(hits) &gt;= limit</code> (<code>:227-228</code>). &ldquo;windows&rdquo; filled the quota in about twenty files.</p>
+<p>v0.4.38 replaced it with FTS5 + BM25 (<code>internal/memsearch</code>). On the same 545-document index the
+incident-A query now ranks the answers <strong>1, 3 and 10 of 437</strong>. That ranking is correct. The
+denominator is the next problem: <strong>437 of 545 documents (80 %) match the query at all</strong>, because
+<code>BuildQuery</code> joins every content term with <code>OR</code> (<code>internal/memsearch/query.go:74</code>).</p>
+<h3 id="incident-b-ranking-worked-the-query-and-one-parameter-did-not">Incident B — ranking worked; the query and one parameter did not</h3>
+<p>Session <code>0whdrpypxd</code>, 2026-11-28T19:16:57–19:19:43Z, model <code>deepseek-flash</code>, 115 messages,
+<strong>after</strong> FTS5 shipped.</p>
+<table>
+<thead>
+<tr>
+<th>Metric</th>
+<th>Value</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>memory_search</code> calls</td>
+<td><strong>101</strong></td>
+</tr>
+<tr>
+<td>Distinct queries</td>
+<td>16</td>
+</tr>
+<tr>
+<td>Calls with query <code>"mcp server internet"</code></td>
+<td><strong>86</strong></td>
+</tr>
+<tr>
+<td>Result chars into the prompt</td>
+<td><strong>165,777</strong> (≈ 41.4k tokens)</td>
+</tr>
+<tr>
+<td>Hits</td>
+<td>exactly 10 on every call — never empty</td>
+</tr>
+<tr>
+<td>Latency</td>
+<td>median 57 ms</td>
+</tr>
+<tr>
+<td>Top scores</td>
+<td>−6.0988, −6.0938, −6.0737, −6.0186, −5.9801, −5.9053 — every <code>title_hit=false</code></td>
+</tr>
+</tbody>
+</table>
+<p>The 86 calls bisected a time window:</p>
+<pre><code class="language-text">until 2026-11-01T00:00:00.5
+until 2026-11-01T00:00:00.25
+   … 50 halvings …
+until 2026-11-01T00:00:00.000003814697265625
+</code></pre>
+<p><code>since</code> and <code>until</code> are declared in the tool schema (<code>internal/tools/specs.go:501-502</code>; the
+description at <code>:496</code> even advertises &ldquo;by keywords, <strong>time</strong>, tags&rdquo;), parsed into
+<code>memSearchArgs</code> (<code>memory_skills.go:17-18</code>), written into the telemetry summary (<code>:103-104</code>), and
+<strong>never applied</strong>. <code>memsearch.Options</code> (<code>internal/memsearch/search.go</code>, <code>type Options</code>) has no
+time field. Every call returned the same ten documents, which the model read as &ldquo;still too
+broad&rdquo; and narrowed again. At 19:19:35 it stopped searching, called <code>memory_fetch</code> on
+<code>0wdqmp24r1</code>, <code>grep</code>ped the spill file twice, and found its answer.</p>
+<h3 id="why-the-telemetry-did-not-catch-it">Why the telemetry did not catch it</h3>
+<p><code>/api/tool-log/stats?tool=memory_search</code> reported <code>distinct_query_rate 0.978</code> and
+<code>consecutive_same_args 0</code>. Both are computed correctly (<code>ToolCallLogStats</code>,
+<code>internal/db/tool_log.go:167</code>): 85 of 86 <code>args_json</code> strings differed by numeric jitter in
+<code>until</code>, and no two adjacent calls were byte-identical. Both metrics measure <strong>argument
+identity</strong>; this loop varied its arguments by a microsecond.</p>
+<p>The same blindness reaches the model. The always-on repeat-awareness advisory
+(<code>tc.RepeatSummary(3, 4)</code>, <code>internal/session/loop.go:436</code>) and the per-call repeat note
+(<code>noteRepeat</code>, <code>internal/tools/repeat.go:43</code>) key on <code>ToolFingerprint</code> (<code>thrash.go:94</code>), which
+normalises arguments only for a few named tools (<code>normalizeArgsForFingerprint</code>, <code>:105</code>).
+<code>memory_search</code> is not one of them, so 86 calls with identical results produced 86 distinct
+fingerprints and <strong>no advisory</strong>. The harness already had the right mechanism; it was keyed on
+the wrong identity.</p>
+<h3 id="term-statistics-rini-n-545">Term statistics (rini, N = 545)</h3>
+<p>Measured by the brief (df counted from <code>mem_doc</code>). The last column is <strong>derived here</strong> from the
+same df using the IDF formula FTS5 actually scores with (next section).</p>
+<table>
+<thead>
+<tr>
+<th>Term</th>
+<th>df</th>
+<th>Share</th>
+<th>IDF, Lucene <code>ln(1+(N−n+½)/(n+½))</code></th>
+<th>IDF, FTS5 <code>ln((N−n+½)/(n+½))</code>, clamped</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>mcp</code></td>
+<td>290</td>
+<td><strong>53.2 %</strong></td>
+<td>0.63</td>
+<td><strong>1e-6</strong> (clamped)</td>
+</tr>
+<tr>
+<td><code>server</code></td>
+<td>269</td>
+<td><strong>49.4 %</strong></td>
+<td>0.71</td>
+<td>0.026</td>
+</tr>
+<tr>
+<td><code>windows</code></td>
+<td>200</td>
+<td>36.7 %</td>
+<td>1.00</td>
+<td>0.544</td>
+</tr>
+<tr>
+<td><code>signing</code></td>
+<td>153</td>
+<td>28.1 %</td>
+<td>1.27</td>
+<td>0.939</td>
+</tr>
+<tr>
+<td><code>internet</code></td>
+<td>102</td>
+<td>18.7 %</td>
+<td>1.67</td>
+<td>1.465</td>
+</tr>
+<tr>
+<td><code>trusted</code></td>
+<td>69</td>
+<td>12.7 %</td>
+<td>2.06</td>
+<td>1.925</td>
+</tr>
+<tr>
+<td><code>smartscreen</code></td>
+<td>19</td>
+<td>3.5 %</td>
+<td>3.33</td>
+<td>3.296</td>
+</tr>
+<tr>
+<td><code>azure</code></td>
+<td>14</td>
+<td>2.6 %</td>
+<td>3.63</td>
+<td>3.601</td>
+</tr>
+<tr>
+<td><code>signtool</code></td>
+<td>3</td>
+<td>0.6 %</td>
+<td>5.05</td>
+<td>5.043</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th>Query</th>
+<th>Max IDF (Lucene)</th>
+<th>Mean IDF (Lucene)</th>
+<th>Outcome</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>mcp server internet</code></td>
+<td><strong>1.673</strong></td>
+<td><strong>1.003</strong></td>
+<td>86 calls, flat −6.1 plateau, no answer</td>
+</tr>
+<tr>
+<td><code>windows signing certificate smartscreen ev</code></td>
+<td>3.332</td>
+<td>1.868</td>
+<td>answer at rank 1 of 437</td>
+</tr>
+<tr>
+<td><code>azure trusted signing</code></td>
+<td>3.628</td>
+<td>2.320</td>
+<td>the three answers at 1–3</td>
+</tr>
+</tbody>
+</table>
+<p>On these three queries, max IDF separates good from bad, and it can be computed before any
+document is scored. Three queries are not a calibration set (see Open question 1).</p>
+<h3 id="what-the-engine-does-with-those-terms-derived-from-source-not-measured">What the engine does with those terms (derived from source, not measured)</h3>
+<p>Reading <code>fts5Bm25GetData</code> / <code>fts5Bm25Function</code> in the SQLite 3.41.2 build Marble links:</p>
+<ol>
+<li><strong>IDF is <code>ln((N − n + 0.5)/(n + 0.5))</code>, and any value ≤ 0 is replaced by <code>1e-6</code>.</strong> That
+   is the non-<code>+1</code> variant. Every term in half the corpus or more scores 0. In Incident B,
+   <code>mcp</code> contributed <strong>nothing</strong> to ranking and <code>server</code> contributed about 2 %. The brief&rsquo;s
+   Lucene-IDF column describes a predictor, not what the engine computes.</li>
+<li><strong>Each phrase in the MATCH expression is scored separately, and its term frequency
+   saturates at <code>k1 + 1 = 2.2</code></strong> (column weights scale tf before saturation, not after). So
+   a document&rsquo;s score cannot exceed <code>2.2 × Σ IDF(phrase)</code>.</li>
+<li><strong>The last term is two phrases.</strong> <code>BuildQuery</code> emits <code>"t1" OR … OR "tn" OR "tn"*</code>
+   (<code>query.go:73-74</code>), so the last term is counted twice and its IDF is in effect doubled.
+   <strong>Term order changes ranking</strong>: <code>mcp server internet</code> weights <code>internet</code> twice, and
+   <code>internet server mcp</code> would weight <code>mcp</code> twice, which is worth 0.</li>
+</ol>
+<p>For <code>mcp server internet</code> the ceiling is therefore about
+<code>2.2 × (0 + 0.026 + 1.465 + 1.465) ≈ 6.50</code> (assuming the <code>internet*</code> prefix df is close to the
+exact df). The observed plateau at −6.10 to −5.91 is <strong>91–94 % of that ceiling</strong>. The top
+results were documents that say &ldquo;internet&rdquo; often. That is BM25 working as designed on a query
+whose only effective term is in 19 % of the corpus.</p>
+<h3 id="three-causes-not-one">Three causes, not one</h3>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Cause</th>
+<th>What it did in B</th>
+<th>Deterministic fix?</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>C1</td>
+<td><code>since</code>/<code>until</code> accepted and ignored</td>
+<td>Turned one bad query into <strong>86 calls</strong>: identical output was read as &ldquo;narrow further&rdquo;</td>
+<td><strong>Yes</strong>: reject them. No threshold involved.</td>
+</tr>
+<tr>
+<td>C2</td>
+<td>Queries with no distinctive term</td>
+<td>The other 15 queries; a plateau that looked like an answer list</td>
+<td><strong>No</strong>: needs a calibrated threshold</td>
+</tr>
+<tr>
+<td>C3</td>
+<td><code>OR</code> semantics and the IDF clamp</td>
+<td>Always 10 hits (437 of 545 match in A), a near-zero junk tail, and no way to return a few hits or none</td>
+<td><strong>Yes</strong>: a relaxation ladder</td>
+</tr>
+</tbody>
+</table>
+<p>The brief treats C2 as the primary defect and C1 as a fold-in. By call count it is the other
+way round. C1 caused 86 of the 101 calls, and C3 is the structural reason the tool can never
+say &ldquo;few&rdquo; or &ldquo;none&rdquo;. This ADR orders the work accordingly (§10, Rollout).</p>
+<h2 id="decision">Decision</h2>
+<p><strong>Fix the two mechanical defects first (C1, C3), because they need no tuning. Then add a
+discrimination check (C2) whose engine computes facts and whose tool decides what to do with
+them. Ship it advisory-only and in shadow mode until it has been calibrated against recorded
+calls.</strong></p>
+<h3 id="1-since-until-reject-them-remove-them-from-the-schema-implement-later">1. <code>since</code> / <code>until</code>: reject them, remove them from the schema, implement later</h3>
+<ul>
+<li>Remove <code>since</code> and <code>until</code> from the <code>memory_search</code> spec (<code>specs.go:501-502</code>) and remove
+  &ldquo;time&rdquo; from its description (<code>:496</code>).</li>
+<li>In <code>memorySearch</code> (<code>memory_skills.go:53</code>), if either field is non-empty after
+  <code>TrimSpace</code>, return an <strong>error</strong> (so <code>ok=0</code> in <code>tool_call_log</code>) rather than results:</li>
+</ul>
+<p><code>text
+  memory_search does not filter by time: since/until are not supported and were never
+  applied. Remove them. To narrow results, add a distinctive term (a name, id, error
+  string or product) or use scope/tags.</code></p>
+<p>An error, not a note: a note above ten unchanged results is exactly what B misread.
+  Models trained on the old schema will keep sending the fields for a while; the error
+  teaches the change in one round.
+- Keep recording the raw values in <code>data</code> (<code>:103-104</code>) so the rejection is visible in
+  telemetry.</p>
+<p><strong>Implementing</strong> a time filter is a separate decision and does not belong here. <code>mem_doc</code>
+already has <code>mtime_unix</code> (<code>internal/db/memindex.go:125</code>), so the SQL is trivial
+(<code>AND d.mtime_unix BETWEEN ? AND ?</code>). The semantics are not. An mtime is when a file was last
+written. A session&rsquo;s work happened at its start, a daily note&rsquo;s date is its file name, and a
+knowledge file is rewritten whenever it is edited. A filter on the wrong clock is a third
+accepted-and-misleading parameter. A follow-up ADR should choose the clock per kind.</p>
+<p><strong>Cost:</strong> one <code>if</code> and two lines of schema removal. <strong>This alone ends Incident B&rsquo;s 86-call
+loop at call two.</strong></p>
+<h3 id="2-a-relaxation-ladder-and-then-all-but-one-then-or">2. A relaxation ladder: AND, then all-but-one, then OR</h3>
+<p>Replace the single <code>OR</code> expression with up to three rungs. <code>BuildQuery</code> produces all of them.
+<code>Search</code> (<code>search.go:82</code>) runs them in order.</p>
+<table>
+<thead>
+<tr>
+<th>Rung</th>
+<th>Expression (terms <code>a b c</code>, last term prefixed)</th>
+<th>Runs when</th>
+<th>Fills</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>and</code></td>
+<td><code>"a" AND "b" AND "c"*</code>, phrase hits first</td>
+<td>always</td>
+<td>up to <code>max</code></td>
+</tr>
+<tr>
+<td><code>and_minus_one</code></td>
+<td><code>("a" AND "b") OR ("a" AND "c"*) OR ("b" AND "c"*)</code></td>
+<td><code>3 ≤ n ≤ 6</code> and <code>and</code> returned fewer than <code>max</code></td>
+<td>the remainder</td>
+</tr>
+<tr>
+<td><code>or</code></td>
+<td><code>"a" OR "b" OR "c"*</code>, pruned per §3</td>
+<td><strong>only when the first two rungs returned nothing</strong></td>
+<td>up to <code>max</code>, marked <code>relaxed: true</code></td>
+</tr>
+</tbody>
+</table>
+<p>Rules:</p>
+<ul>
+<li><strong>Rungs 1–2 fill and rung 3 replaces.</strong> AND hits and all-but-one hits are both plausibly
+  relevant, so filling across them keeps a five-term query with one stray word from losing
+  its best documents. OR hits are the dross, so they appear only when nothing better exists,
+  and they are labelled.</li>
+<li><strong>Each term appears once</strong>, the last as <code>"t"*</code> only (prefix matching includes the exact
+  term). This removes the double-counting in Context item 3 and makes ranking independent of
+  term order.</li>
+<li><code>and_minus_one</code> is the FTS5 form of <code>minimum_should_match: "n−1"</code>. FTS5 has no <code>mm</code>
+  operator. Enumerating n conjunctions is cheap up to six terms; above six, skip straight to
+  <code>or</code>.</li>
+<li><strong>Empty is now reachable.</strong> If no document contains any term, the result is
+  <code>no matches</code>, which is the correct answer for an agent.</li>
+<li><code>Result</code> gains <code>Rung string</code> and <code>Relaxed bool</code>; the tool logs both.</li>
+</ul>
+<p><strong>On the brief&rsquo;s step 3 (phrase as a gate): rejected.</strong> A phrase match contains every content
+term, so the phrase set is a subset of the <code>and</code> rung. Gating on it would discard AND hits
+whenever one accidental phrase match exists. Agents write keyword bags, not quotations, so
+phrase matches are mostly accidental. Phrase-first stays as the <strong>ordering inside the <code>and</code>
+rung</strong>, which is what <code>add(q.Phrase, true)</code> (<code>search.go:126</code>) and <code>TestSearchPhraseFirst</code>
+already do.</p>
+<p><strong>Regression risk, stated:</strong> under OR, the incident-A query ranks the answers at 1, 3 and 10.
+If those documents lack one of the five terms and other documents contain all five, the ladder
+could push them down. The all-but-one rung exists to prevent that. Replaying the incident-A
+query on rini&rsquo;s index is an acceptance criterion (Testing), not an assumption.</p>
+<p><strong>Cost:</strong> at most <code>2 + n</code> MATCH queries instead of 2, each LIMITed. Latency on the 545-document
+index is unmeasured; budget it in tests (Open question 6).</p>
+<h3 id="3-corpus-common-terms-leave-the-or-rung-zero-scores-leave-the-list-the-junk-tail">3. Corpus-common terms leave the OR rung; zero scores leave the list (the junk tail)</h3>
+<p>This replaces the brief&rsquo;s step 6 (&ldquo;dynamic stopwords&rdquo;), with one difference: <strong>common terms
+are pruned from OR, never from AND.</strong></p>
+<ul>
+<li>In <code>and</code> and <code>and_minus_one</code>, a common term is a useful constraint. &ldquo;mcp&rdquo; in 53 % of notes
+  still halves the candidate set, so it stays.</li>
+<li>In <code>or</code>, a term with <strong>df ≥ N/2</strong> cannot affect ranking (FTS5 gives it IDF 1e-6) and can
+  only add recall: every document that matched only that term lands at score ≈ −0.0000. The
+  OR rung drops such terms. The cut-off is the engine&rsquo;s own clamp boundary, not a tuned
+  number. If every term is pruned, the OR rung returns nothing and §5&rsquo;s note explains why.</li>
+<li><strong>Floor:</strong> a hit with <code>|score| &lt; 5e-5</code> (it prints as <code>−0.0000</code> at four decimals) is never
+  returned. It carries no ranking information.</li>
+</ul>
+<p>This fixes the junk tail at the mechanism, so it belongs in this ADR rather than a separate
+one. <strong>Provenance note:</strong> the brief attributes &ldquo;9 of 10 slots at ≈ −0.0000&rdquo; to Incident A,
+which ran the pre-FTS5 linear walk and recorded no scores. The figure probably comes from the
+post-fix replay or the 201-file fixture (&ldquo;−0.0000 for poison filler&rdquo;). The mechanism stands
+either way (Context, item 1). The attribution should be corrected in the brief.</p>
+<h3 id="4-term-statistics-come-from-fts5-not-a-maintained-term-df-table">4. Term statistics come from FTS5, not a maintained <code>term → df</code> table</h3>
+<p>The brief proposes a <code>term → df</code> table maintained at reindex. <strong>Rejected.</strong> The FTS5 index is
+already that table:</p>
+<ul>
+<li><strong>Per-term df:</strong> <code>SELECT count(*) FROM mem_fts WHERE mem_fts MATCH ?</code> with <code>"term"</code> bound.
+  That is one doclist read per term. The prefix form <code>"t"*</code> gives prefix df under the same
+  definition FTS5 uses for IDF.</li>
+<li><strong>Alternative, if per-term counts prove slow:</strong>
+  <code>CREATE VIRTUAL TABLE temp.mem_vocab USING fts5vocab(main, mem_fts, row)</code> on the index
+  connection, then <code>SELECT doc FROM mem_vocab WHERE term = ?</code>. A <code>temp</code> table needs no
+  <code>MemIndexSchemaVersion</code> bump (<code>memindex.go:19</code>). The brief found fts5vocab &ldquo;awkward through
+  the Python sqlite build on the peer&rdquo;. That was a property of the measuring tool; FTS5 is
+  compiled into the modernc build (<code>ENABLE_FTS5</code>), and fts5vocab ships with it. A unit test
+  confirms it before anyone relies on it.</li>
+<li><strong>Conjunctive count</strong> (QPP &ldquo;query scope&rdquo;): <code>SELECT count(*)</code> over the <code>and</code> expression,
+  joined to <code>mem_doc</code> for <code>kind</code> when scoped. This number matters more than max IDF: it
+  separates &ldquo;every word is common&rdquo; from &ldquo;every word is common <strong>and</strong> so is their
+  combination&rdquo;.</li>
+</ul>
+<p>A maintained table would duplicate the inverted index, need a schema bump and a reindex pass,
+and could drift from the thing it summarises. N and df are taken over the <strong>whole</strong> index
+because that is what FTS5&rsquo;s IDF uses; scope only affects <code>DocsInScope</code>.</p>
+<p><code>Result</code> gains:</p>
+<pre><code class="language-go">type TermStat struct {
+    Term string
+    DF   int     // docs containing the term (prefix df for the last term)
+    IDF  float64 // Lucene variant ln(1+(N-n+0.5)/(n+0.5)), the predictor; never negative
+}
+
+// in Result
+Terms    []TermStat
+N        int     // DocsIndexed, repeated for the reader
+ANDHits  int     // docs matching every content term, in scope
+Ceiling  float64 // 2.2 × Σ FTS5-IDF over the phrases actually scored
+</code></pre>
+<h3 id="5-the-discrimination-check-facts-in-the-engine-policy-in-the-tool-advisory-first">5. The discrimination check: facts in the engine, policy in the tool; advisory first</h3>
+<p><strong>Placement.</strong> <code>internal/memsearch</code> computes and returns facts (§4) and never refuses.
+<code>internal/tools/memory_skills.go</code> decides what to tell whom. Three reasons:</p>
+<ol>
+<li><strong>Callers differ.</strong> <code>memory_search</code> serves a model that can reformulate.
+   <code>MemoryHits</code> (<code>memory_skills.go:25</code>, used by subprocess context — ADR-0031,
+   <code>internal/session/subprocess_context.go:98</code>) injects hits that nobody asked for. A
+   non-discriminative query there should inject <strong>nothing</strong>, not a note: no agent is waiting
+   to refine it, and dross only costs tokens. That is a policy difference, so it lives in the
+   policy layer.</li>
+<li><strong>Thresholds are policy.</strong> They will be tuned against telemetry (Open question 1). Engine
+   tests should assert facts (df, AND count, rung), which do not move when a threshold moves.</li>
+<li><strong>Precedent.</strong> Degraded-mode wording is already added in the tool (<code>memSearchDegradedNote</code>,
+   <code>memory_skills.go:62-71</code>), not the engine.</li>
+</ol>
+<p><strong>The check.</strong> A query is <em>non-discriminative</em> when <strong>both</strong> of these hold:</p>
+<ul>
+<li><strong>min df share &gt; T</strong>: every content term is in more than T of the corpus. T defaults to
+  <strong>13.5 %</strong>, the df share at which Lucene IDF = 2.0 (<code>n ≈ (N+1)/e² − ½</code>). The brief says
+  &ldquo;&gt; ~10 %&rdquo;; IDF 2.0 is 13.5 % on this formula, or 11.9 % on FTS5&rsquo;s. The default is expressed
+  as a share because a share is legible in the note and does not depend on the IDF variant.</li>
+<li><strong>ANDHits ≥ max_results</strong>: the combination of terms does not narrow below a page either.</li>
+</ul>
+<p>The second clause is the correction to the brief&rsquo;s step 1. Max IDF alone gates &ldquo;common words,
+rare combination&rdquo; queries that are perfectly answerable, and it ignores the one number FTS5
+can supply exactly. If B&rsquo;s <code>ANDHits</code> was below 10, the ladder would already have returned a
+short list, and a short list is a signal in itself.</p>
+<p><strong>What it does, phase 1 (ships with this ADR).</strong> Facts only, no cap:</p>
+<ul>
+<li>Every <code>memory_search</code> text result starts with one fact line. It is added in <code>memorySearch</code>
+  (<code>:53</code>), not <code>runMemorySearch</code>, because <code>memorySearchHits</code> splits the text on newlines
+  (<code>:50</code>) and the header must not become a subprocess-context hit:</li>
+</ul>
+<p><code>text
+  [terms: mcp 290/545 · server 269/545 · internet 102/545 · all terms: 37 docs · rung: and]</code></p>
+<p>(37 is illustrative; B&rsquo;s real <code>ANDHits</code> is not in the brief.)
+- When the check fires, a second line follows:</p>
+<p><code>text
+  [low-distinctiveness query: every term appears in more than 13% of notes, and 37 notes
+  contain all of them. These results are not ranked by anything specific to your question.
+  Add a distinctive term — a name, id, error string, product or file.]</code></p>
+<ul>
+<li><code>data.would_gate = true</code> is logged, and the hits are returned unchanged.</li>
+</ul>
+<p><strong>Phase 2 (after calibration):</strong> when the check fires, return at most <strong>3</strong> hits instead of
+<code>max</code>. <strong>Never zero.</strong> Zero is reserved for &ldquo;no document contains these terms&rdquo;, which the
+ladder now produces honestly. A gate that returns zero hides the answer when the check is
+wrong, and nobody knows whether it was wrong in B (Open question 2).</p>
+<p><strong>Cost:</strong> n + 1 COUNT queries and about 150 chars of header. In B, one header line per call
+would have cost 101 × ~150 ≈ 15k chars and saved nothing by itself. The savings come from
+§1 ending the loop.</p>
+<h3 id="6-ceiling-normalised-quality-log-it-do-not-print-it">6. Ceiling-normalised quality: log it, do not print it</h3>
+<p>The brief&rsquo;s step 4 divides bm25 by <code>Σ IDF(t)</code> for a 0…1 match quality. Corrected and kept as
+<strong>telemetry only</strong>:</p>
+<ul>
+<li>Use the bound the engine actually has: <code>quality = |score| / Ceiling</code>, where <code>Ceiling =
+  (k1 + 1) × Σ FTS5-IDF</code> over the phrases in the rung that produced the hit. With k1 = 1.2
+  this lies in [0, 1) for any column weights, because weights scale tf before saturation
+  (Context, item 2). Dividing by Lucene IDF, as the brief&rsquo;s formula implies, mixes two IDFs
+  and is not bounded by 1.</li>
+<li><strong>It does not detect C2.</strong> By the arithmetic above, B&rsquo;s plateau sits at about 0.91–0.94.
+  Quality measures how fully a document matches the query&rsquo;s terms, not whether the terms
+  discriminate. On a common-term query, saturation makes the dross score as &ldquo;confident&rdquo;. A
+  printed <code>0.94</code> beside each B hit would have made the loop more convincing, not less. So
+  <code>docs[].quality</code> and <code>quality_top1</code> go in the summary for calibration, and nothing goes in
+  the text.</li>
+</ul>
+<p><strong>On min–max normalisation (the brief&rsquo;s &ldquo;trap&rdquo;): agreed, with the reason stated precisely.</strong>
+Min–max within a result list maps the top hit to 1.0 by construction, so no threshold on it
+can ever reject the top hit, and any plateau looks like a confident ranking. It throws away
+the absolute level, which is the one thing a bad-query detector needs. It is legitimate for
+<strong>fusing</strong> two ranked lists (Elastic&rsquo;s documented use, and the hybrid case deferred below),
+and illegitimate for <strong>judging</strong> one. Ceiling normalisation keeps the absolute level because
+its denominator comes from the query, not the result set.</p>
+<h3 id="7-score-spread-log-it-never-emit-it-alone">7. Score spread: log it, never emit it alone</h3>
+<p>The brief&rsquo;s step 5 flags a plateau when <code>(top1 − top10)/|top1| &lt; ~10 %</code>. Kept as a logged
+feature (<code>spread_top</code>), with no text until calibrated, for two reasons:</p>
+<ul>
+<li><strong>It shares min–max&rsquo;s blind spot.</strong> It is scale-free, so ten equally excellent hits (a
+  recurring daily-note topic, several sessions on one feature) look exactly like ten equally
+  irrelevant ones. On its own it would flag the good case.</li>
+<li><strong>Under the ladder, k varies.</strong> Compute over <code>top1 … topk</code> with <code>k = len(hits)</code>, and treat
+  <code>k &lt; 3</code> as undefined.</li>
+</ul>
+<p>It can join the check in §5 as a third clause if calibration shows it adds separation. B&rsquo;s
+top-6 spread is (6.0988 − 5.9053)/6.0988 = <strong>3.2 %</strong>. The brief does not give its top-10.</p>
+<h3 id="8-a-semantic-fingerprint-for-memory_search-leave-anti-repeat-n-alone">8. A semantic fingerprint for memory_search; leave <code>--anti-repeat-n</code> alone</h3>
+<p>Add <code>case "memory_search":</code> to <code>normalizeArgsForFingerprint</code> (<code>thrash.go:105</code>), with the
+fingerprint <code>search|</code> + sorted <code>Terms</code> + scope + sorted lowercased tags + clamped
+<code>max_results</code>. <code>since</code>/<code>until</code> are not part of it (§1 rejects them anyway, but a stale model
+must not dodge the fingerprint while that error is in flight).</p>
+<p>That is enough to bring the <strong>existing, always-on</strong> repeat note (<code>repeat.go:18</code>, three
+identical results) and the advisory (<code>loop.go:436</code>) to bear on a B-shaped loop by call three.</p>
+<p><strong>On the brief&rsquo;s &ldquo;turn <code>--anti-repeat-n</code> back on (it is 0 on rini)&rdquo;: rejected as worded.</strong> It
+is 0 on every harness. ADR-0022 made identical-fingerprint hard-fail opt-in on purpose
+(<code>internal/config/config.go:142-145</code>), because legitimate polling shares fingerprints. The
+advisory channel is the right strength here, and the advisory was what failed, through the
+fingerprint. Flipping a global default to fix one tool&rsquo;s fingerprint would reopen ADR-0022.</p>
+<h3 id="9-telemetry-the-next-incident-needs">9. Telemetry the next incident needs</h3>
+<p>In the <code>memory_search</code> summary <code>data</code> (all additive, no schema change; <code>result_summary_json</code> is
+free JSON):</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>rung</code>, <code>relaxed</code></td>
+<td>§2</td>
+</tr>
+<tr>
+<td><code>term_df</code></td>
+<td><code>{term: df}</code>, plus <code>docs_total_n</code></td>
+</tr>
+<tr>
+<td><code>min_df_share</code>, <code>max_idf</code>, <code>mean_idf</code></td>
+<td>§5 predictor inputs (Lucene IDF, comparable with the brief)</td>
+</tr>
+<tr>
+<td><code>and_hits</code></td>
+<td>§4 conjunctive count</td>
+</tr>
+<tr>
+<td><code>quality_top1</code>, <code>docs[].quality</code>, <code>spread_top</code></td>
+<td>§6, §7</td>
+</tr>
+<tr>
+<td><code>would_gate</code></td>
+<td>§5 check result, logged in both phases</td>
+</tr>
+<tr>
+<td><code>fingerprint</code></td>
+<td>§8, so the stats endpoint can use it without re-deriving</td>
+</tr>
+<tr>
+<td><code>rejected_args</code></td>
+<td>§1, e.g. <code>["since","until"]</code></td>
+</tr>
+</tbody>
+</table>
+<p>In <code>ToolCallLogStats</code> (<code>tool_log.go:167</code>), two new fields beside the existing ones:</p>
+<ul>
+<li><code>distinct_fingerprint_rate</code>: distinct <code>(session, data.fingerprint)</code> over calls. B would have
+  scored about 16/101 ≈ 0.16 where <code>distinct_query_rate</code> reported 0.978.</li>
+<li><code>saturated_rate</code>: the fraction of calls with <code>hit_count == data.max_results</code>. A read 1.0 and
+  B read 1.0; neither number was being looked at.</li>
+</ul>
+<p><code>distinct_query_rate</code> stays. It is honest about what it measures, and the docs comment
+(<code>tool_log.go:163-165</code>) should say that it measures argument identity.</p>
+<h3 id="10-where-this-adr-differs-from-the-brief">10. Where this ADR differs from the brief</h3>
+<table>
+<thead>
+<tr>
+<th>Brief step</th>
+<th>This ADR</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1. Pre-retrieval maxIDF gate as primary fix, refusing with a message</td>
+<td><strong>Kept, demoted, changed.</strong> Advisory note in phase 1, cap at 3 (never zero) in phase 2. Fires on min-df-share <strong>and</strong> conjunctive count, not max IDF alone. In the tool, not the engine.</td>
+<td>C1 caused 86 of 101 calls and has a threshold-free fix. Max IDF ignores the combination. The threshold is one measurement.</td>
+</tr>
+<tr>
+<td>— maintained <code>term → df</code> table</td>
+<td><strong>Rejected</strong>: FTS5 doclist counts or a <code>temp</code> fts5vocab</td>
+<td>Duplicates the index, needs a schema bump, can drift</td>
+</tr>
+<tr>
+<td>2. AND, then OR on zero</td>
+<td><strong>Kept and extended</strong>: AND → all-but-one → OR; rungs 1–2 fill, OR only on empty; each term once</td>
+<td>Prevents a single stray term collapsing a long query straight into OR dross</td>
+</tr>
+<tr>
+<td>3. Phrase as a gate</td>
+<td><strong>Rejected</strong>: phrase-first ordering inside the AND rung (status quo)</td>
+<td>Phrase ⊂ AND; agent queries are keyword bags</td>
+</tr>
+<tr>
+<td>4. Printable 0…1 score</td>
+<td><strong>Kept as telemetry, not printed</strong>; denominator corrected to <code>2.2 × Σ FTS5-IDF</code></td>
+<td>Reads ≈ 0.93 on B&rsquo;s dross: it measures match completeness, not discrimination</td>
+</tr>
+<tr>
+<td>5. Spread check with text warning</td>
+<td><strong>Logged only</strong>; candidate third clause for §5</td>
+<td>Scale-free, so it flags many-good-answer queries too</td>
+</tr>
+<tr>
+<td>6. Dynamic stopwords</td>
+<td><strong>Narrowed</strong>: prune df ≥ N/2 terms from the <strong>OR rung only</strong>; keep them in AND</td>
+<td>Common terms are good AND constraints; in OR they only add the junk tail</td>
+</tr>
+<tr>
+<td>7. Semantic fingerprint + <code>--anti-repeat-n</code> on</td>
+<td><strong>Fingerprint kept; flag left off</strong></td>
+<td>The always-on advisory is sufficient once the fingerprint is right; ADR-0022 made hard-fail opt-in deliberately</td>
+</tr>
+<tr>
+<td>Fold-in: since/until</td>
+<td><strong>Promoted to §1, ships first; rejected now, implemented in a later ADR</strong></td>
+<td>Proximate cause of the loop; choosing a time filter&rsquo;s clock is its own decision</td>
+</tr>
+<tr>
+<td>Fold-in: junk tail</td>
+<td><strong>In this ADR (§3)</strong>, plus one new defect: last-term double counting</td>
+<td>Same mechanism as the gate (the IDF clamp), same df facts</td>
+</tr>
+</tbody>
+</table>
+<h2 id="consequences">Consequences</h2>
+<p><strong>Bounded claim.</strong> None of this finds an answer that is not in the corpus, and none of it makes
+a vague question specific. The best outcome is that the tool fails fast, says why in numbers
+the model can act on, and stops supplying identical output for a loop to feed on.</p>
+<table>
+<thead>
+<tr>
+<th>Scenario</th>
+<th>Outcome</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Agent passes <code>since</code>/<code>until</code> (B&rsquo;s 86 calls)</td>
+<td>Error on call one, naming the reason. <strong>Solved.</strong></td>
+</tr>
+<tr>
+<td>Agent repeats a semantically identical search</td>
+<td>Repeat note on call three and a standing advisory, through the existing channel. <strong>Solved for the visible case.</strong></td>
+</tr>
+<tr>
+<td>All-common-term query (B&rsquo;s other 15 calls)</td>
+<td>Fact line and low-distinctiveness note; still 10 hits in phase 1, 3 in phase 2. <strong>Mitigated</strong>: the threshold is unproven.</td>
+</tr>
+<tr>
+<td>Multi-term query whose terms co-occur in few docs</td>
+<td>AND rung returns a short list; <code>saturated_rate</code> falls. <strong>Improved.</strong></td>
+</tr>
+<tr>
+<td>Five-term query with one stray word (A)</td>
+<td>All-but-one rung keeps the relevant set. <strong>Expected; must be verified by replay.</strong></td>
+</tr>
+<tr>
+<td>Query matching only corpus-common terms under OR</td>
+<td>No −0.0000 tail. <strong>Solved.</strong></td>
+</tr>
+<tr>
+<td>Answer present, but described in words the query does not use</td>
+<td>Still missed. Vocabulary mismatch is out of scope (embeddings, deferred). <strong>Not solved.</strong></td>
+</tr>
+<tr>
+<td>Answer not in memory</td>
+<td><code>no matches</code> or a labelled weak list, sooner. <strong>Correctly not solved.</strong></td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Result counts drop and become variable.</strong> Prompts and tests that assume <code>hit_count ==
+  max_results</code> change. Fewer tokens is the intent.</li>
+<li><strong>Scores change for every query</strong> (single phrase per term, ladder). Any tooling comparing
+  raw bm25 across versions breaks. Raw bm25 was never comparable across queries anyway.</li>
+<li><strong>Per-call cost rises</strong> by <code>n + 1</code> COUNTs and up to two extra MATCH rungs. Unmeasured; see
+  Open question 6.</li>
+<li><strong>A false-positive note can mislead.</strong> A useful query flagged &ldquo;low distinctiveness&rdquo; may be
+  abandoned early. Phase 1 keeps the hits, so the cost is a wasted reformulation, not a
+  hidden answer.</li>
+<li><strong>Models lose a parameter</strong> they believed in. That is the point: a parameter that does
+  nothing is worse than an absent one.</li>
+</ul>
+<h2 id="alternatives-rejected">Alternatives rejected</h2>
+<table>
+<thead>
+<tr>
+<th>Alternative</th>
+<th>Why not</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Lucene <code>coord</code> (matched/total clause boost) as such</td>
+<td>Retired in Lucene 7 (LUCENE-7369) and absent from FTS5. Its intent, rewarding documents that match more terms, is met structurally by the ladder, which filters rather than boosts.</td>
+</tr>
+<tr>
+<td>Min–max normalisation + <code>min_score</code></td>
+<td>Forces the best hit to 1.0; a plateau of dross normalises into confidence (§6). Right for fusion, wrong for judgement.</td>
+</tr>
+<tr>
+<td>Embeddings / hybrid retrieval now</td>
+<td>Bridges vocabulary mismatch, not underspecified intent. B&rsquo;s query would match confidently and plateau with different numbers. Also a new dependency (cf. ADR-0037 Locked 4). Deferred, not ruled out.</td>
+</tr>
+<tr>
+<td>Static corpus stopword list (add &ldquo;mcp&rdquo;, &ldquo;server&rdquo;…)</td>
+<td>Corpus-specific: &ldquo;mcp&rdquo; is common on rini and rare elsewhere. Rots as memory grows, and removing a term from AND discards a good constraint.</td>
+</tr>
+<tr>
+<td>A maintained <code>term → df</code> table</td>
+<td>Duplicates FTS5&rsquo;s own index; schema bump; drift risk (§4).</td>
+</tr>
+<tr>
+<td>Phrase-only gate</td>
+<td>Phrase ⊂ AND; hides AND hits for incidental phrases (§2).</td>
+</tr>
+<tr>
+<td>Hard refusal (zero hits) on a low max IDF</td>
+<td>Uncalibrated threshold with an unrecoverable failure mode: it hides the answer when wrong (§5, Open question 2).</td>
+</tr>
+<tr>
+<td>Silently ignoring <code>since</code>/<code>until</code> but noting it in the text</td>
+<td>B shows a note beside unchanged results is read as &ldquo;narrow further&rdquo;. An error changes the next call.</td>
+</tr>
+<tr>
+<td>Global <code>--anti-repeat-n=3</code></td>
+<td>Reopens ADR-0022&rsquo;s opt-in decision to fix one tool&rsquo;s fingerprint (§8).</td>
+</tr>
+<tr>
+<td>Gate in <code>internal/memsearch</code></td>
+<td>Engine callers need different policies (<code>MemoryHits</code> vs the model-facing tool); thresholds would leak into engine tests (§5).</td>
+</tr>
+</tbody>
+</table>
+<h2 id="open-questions">Open questions</h2>
+<ol>
+<li><strong>Is the threshold right?</strong> T = 13.5 % (Lucene max IDF 2.0) comes from one bad query and two
+   good ones, and <code>trusted</code> (df 69) clears it by five documents. It is a placeholder, not a
+   finding. <strong>Calibration plan, against <code>tool_call_log</code></strong> (the brief counts 134
+   <code>memory_search</code> rows on rini; not verified here):</li>
+<li>Export <code>session_id, seq, ts, args_json, result_summary_json, hit_count</code> for
+      <code>tool_name='memory_search'</code>, plus every other tool row in the same sessions (needed to
+      label outcomes).</li>
+<li><strong>Deduplicate by (session, §8 fingerprint)</strong> before anything else. B is 101 of the
+      rows; undeduplicated, one session decides the threshold. Report the deduplicated count.
+      It may be too small to fit anything.</li>
+<li>Label each query chain by what followed. <strong>Success:</strong> a returned path is
+      <code>memory_fetch</code>ed and no overlapping-term search follows within the next 5 calls.
+      <strong>Failure:</strong> 3 or more reformulations with overlapping terms, or abandonment (a fetch or
+      shell read of a path never returned). Hand-review every label; the set is small enough.</li>
+<li>Recompute features against the current index: min df share, max/mean IDF, <code>and_hits</code>,
+      and, for post-FTS5 rows only, <code>quality_top1</code> and <code>spread_top</code> from the logged
+      <code>docs[].score</code>. Caveat: df has drifted since the calls were made, and pre-FTS5 rows
+      (A) have no scores.</li>
+<li>Choose the <strong>largest T that flags no success-labelled query</strong>, because a false positive
+      costs more than a miss, and report its margin. If no T separates the classes, phase 2
+      does not ship; the fact line stays.</li>
+<li>Repeat on the phase-1 shadow log (<code>would_gate</code>) after several weeks of normal use, which
+      is a better sample than two incidents.</li>
+<li><strong>Should a gated query return zero hits or a few?</strong> This ADR says never zero (phase 2: 3).
+   ~~The deciding fact is in the existing log: was <code>0wdqmp24r1</code> among B&rsquo;s returned
+   <code>data.docs</code>?~~ <strong>RESOLVED — the &ldquo;never zero&rdquo; decision is now supported by evidence.</strong>
+   <code>session/0wdqmp24r1.md</code> <strong>was</strong> returned, in <strong>2 of B&rsquo;s 101</strong> result sets, and the agent
+   still abandoned search and <code>memory_fetch</code>ed it by hand (<code>{"session_id": "0wdqmp24r1"}</code>).
+   So the answer was on screen and the failure was <strong>presentation</strong>, not retrieval: the
+   excerpt did not show the model it was the answer. A gate returning zero would have hidden
+   a document that was actually delivered. Phase 2&rsquo;s cap-at-3 stands; zero stays reserved for
+   &ldquo;no document contains these terms.&rdquo; The corollary is a new problem this ADR does not
+   solve: <strong>when the answer is present but unrecognisable, the excerpt is the defect.</strong>
+   Measured 2026-11-29 by the harness agent against session <code>0whdrpypxd</code>&rsquo;s recorded rows.</li>
+<li><strong>Engine or tool?</strong> This ADR says the tool (§5). The counter-argument is that a future HTTP
+   search endpoint would have to re-implement the policy. If one appears, move the policy into
+   a small <code>memsearch/policy.go</code> that is still separate from <code>Search</code>, rather than into
+   <code>Search</code>.</li>
+<li><strong>B&rsquo;s conjunctive count.</strong> ~~How many of the 545 documents contain all of <code>mcp</code>, <code>server</code>
+   and <code>internet</code>? If it is below 10, the ladder alone would have produced a visibly short
+   list in B, and the case for the §5 check weakens.~~ <strong>RESOLVED — and it strengthens §5.</strong>
+   Measured on rini&rsquo;s live index (N = 545), 2026-11-29:</li>
+</ol>
+<table>
+<thead>
+<tr>
+<th>rung for <code>mcp server internet</code></th>
+<th>documents</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>AND of all three</td>
+<td><strong>82</strong> (15.0 %)</td>
+</tr>
+<tr>
+<td>all-but-<code>mcp</code> (<code>server</code> + <code>internet</code>)</td>
+<td>88</td>
+</tr>
+<tr>
+<td>all-but-<code>server</code> (<code>mcp</code> + <code>internet</code>)</td>
+<td>92</td>
+</tr>
+<tr>
+<td>all-but-<code>internet</code> (<code>mcp</code> + <code>server</code>)</td>
+<td>190</td>
+</tr>
+</tbody>
+</table>
+<p>Every rung is far above a page of 10, so <strong>the ladder alone would not have shortened B&rsquo;s
+   list at all</strong> — it would still have returned a full, uniformly weak page, just via a
+   narrower rung. The §5 discrimination check is therefore load-bearing, not decorative. The
+   same measurement on incident A&rsquo;s query gives <code>AND(windows, signing, smartscreen)</code> = 15 and
+   <code>AND(azure, trusted, signing)</code> = 11: both just above a page, so A would have produced a
+   short-but-not-empty list under the ladder, which is the intended signal.
+5. <strong>Does the incident-A replay hold under the ladder?</strong> The three answer documents must stay
+   in the top 10 for <code>windows signing certificate smartscreen ev</code>. If they lack a term, the
+   all-but-one rung must catch them; if they lack two, this ADR&rsquo;s ladder regresses A, and the
+   rung design needs revisiting.
+6. <strong>Latency.</strong> Median today is 57 ms (B). What do <code>n + 1</code> COUNTs and up to two extra rungs
+   add on 545 documents, and at 5,000? If the per-term COUNTs dominate, switch to the <code>temp</code>
+   fts5vocab table (§4) or cache df per reindex generation (invalidated in <code>reindexLocked</code>).
+7. <strong>Is the 2.2 ceiling exact under column weights for every rung?</strong> The derivation
+   (Context, item 2) reads the 3.41.2 source; a unit test should assert <code>|score| &lt; Ceiling</code>
+   over a fixture before <code>quality</code> is trusted in calibration.
+8. <strong>Which clock does a future time filter use</strong> (§1)? Session start, last message, daily file
+   name, or knowledge mtime, per kind. Separate ADR.</p>
+<h2 id="rollout">Rollout</h2>
+<ol>
+<li><strong>§1</strong> — reject <code>since</code>/<code>until</code>, remove them from the spec. No dependencies; ship alone.</li>
+<li><strong>§8</strong> — the <code>memory_search</code> fingerprint case. Independent, small; makes the existing
+   advisory work.</li>
+<li><strong>§2 + §3</strong> — the ladder, single-phrase terms, OR-rung pruning, zero floor. Needs the replay
+   in Open question 5 before release.</li>
+<li><strong>§4 + §9</strong> — term stats, conjunctive count, ceiling, all summary fields, and
+   <code>distinct_fingerprint_rate</code> / <code>saturated_rate</code>.</li>
+<li><strong>§5 phase 1</strong> — fact line, advisory note, <code>would_gate</code> logging.</li>
+<li><strong>Calibrate</strong> (Open question 1), answer Open question 2, then decide phase 2.</li>
+</ol>
+<p>Steps 1–2 alone would have stopped Incident B at about call three. Nothing here needs a
+<code>marble.db</code> or <code>memory-index.db</code> schema change.</p>
+<h3 id="testing">Testing</h3>
+<p><strong>Unit — <code>internal/memsearch</code></strong> (fixture index, extending <code>memsearch_test.go</code>):</p>
+<ul>
+<li><code>BuildQuery</code> emits each term once, the last as <code>"t"*</code> only. Ranking is invariant to term
+  order (new test; today&rsquo;s behaviour fails it).</li>
+<li>Ladder: a fixture where 3 documents contain all terms and 50 contain one returns exactly the
+  3, <code>Rung="and"</code>. Remove one term from two of them and the all-but-one rung fills. A query
+  with no co-occurrence reaches <code>or</code> with <code>Relaxed=true</code>. A query matching nothing returns
+  zero hits.</li>
+<li>OR pruning: with a term in ≥ N/2 of the fixture, no OR-rung hit matches only that term, and
+  no hit has <code>|score| &lt; 5e-5</code>.</li>
+<li><code>TermStats</code>: df from MATCH COUNT equals a brute-force count over <code>mem_doc</code>. A <code>temp</code>
+  fts5vocab table can be created on the modernc build (guards §4&rsquo;s alternative).</li>
+<li><code>|score| &lt; Ceiling</code> for every hit across the fixture (Open question 7).</li>
+<li>Existing <code>TestSearchRanksRareTermAboveCommonTerm</code>, <code>TestSearchPhraseFirst</code>,
+  <code>TestSearchPrefixOnLastTerm</code> still pass.</li>
+</ul>
+<p><strong>Unit — <code>internal/tools</code>:</strong></p>
+<ul>
+<li><code>memory_search</code> with <code>since</code> or <code>until</code> returns an error mentioning both and records
+  <code>rejected_args</code>. Without them it behaves as before.</li>
+<li><code>ToolFingerprint("memory_search", …)</code> is equal for argument sets that differ only in term
+  order, case, or stopwords; three such calls with identical results produce the repeat note.</li>
+<li>The check fires on a fixture shaped like B (all terms &gt; T, <code>and_hits ≥ max</code>) and not on one
+  shaped like <code>azure trusted signing</code>. The fact line is present in <code>memorySearch</code> text and
+  absent from <code>MemoryHits</code> output.</li>
+</ul>
+<p><strong>Replay (manual, on rini, before step 3 ships):</strong> the three queries in Context, each recording
+rung, <code>and_hits</code>, ranks of the known answer documents, <code>would_gate</code>, and latency. Pass
+criteria: the A answers stay in the top 10; <code>azure trusted signing</code> keeps them at 1–3 with
+<code>would_gate=false</code>; <code>mcp server internet</code> reports <code>would_gate=true</code>.</p>
+    </article>
+  </main>
+  <footer class="doc-foot">Rendered from <code>0042-memory-search-query-discrimination.md</code> · <a href="index.html">all ADRs</a> · run <code>python3 adr/render_docs.py</code> to refresh</footer>
+</body>
+</html>
