@@ -9,6 +9,7 @@
     transcript: document.getElementById("transcript"),
     input: document.getElementById("input"),
     send: document.getElementById("btn-send"),
+    fork: document.getElementById("btn-fork"),
     overageRescue: document.getElementById("btn-overage-rescue"),
     overageRescueErr: document.getElementById("overage-rescue-err"),
     routePop: document.getElementById("route-popover"),
@@ -922,6 +923,7 @@
     // Block Send while attachments are still uploading (avoids race / missing ids).
     const uploading = attachUploading > 0;
     els.send.disabled = !on || busy || closed || uploading;
+    if (els.fork) els.fork.disabled = !on || busy || closed || uploading;
     if (els.send) {
       els.send.title = uploading
         ? "Wait for attachment upload to finish"
@@ -3758,6 +3760,42 @@
       }
     });
   }
+  let forkInFlight = false;
+  if (els.fork) {
+    els.fork.addEventListener("click", async () => {
+      if (!activeId || busy || attachUploading > 0 || forkInFlight) return;
+      const content = els.input.value.trim();
+      const ids = stagedAttachments.map((a) => a.id);
+      const payload = { content, attachment_ids: ids };
+      if (pendingRoutePreset) payload.agent_preset_id = pendingRoutePreset;
+      forkInFlight = true;
+      els.fork.disabled = true;
+      try {
+        const res = await api(`/api/sessions/${encodeURIComponent(activeId)}/fork`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        const newId = res && res.session && res.session.id;
+        if (!newId) throw new Error("fork did not return a session");
+        pendingRoutePreset = "";
+        paintRouteChip();
+        els.input.value = "";
+        composeHistIdx = -1;
+        composeDraftBackup = "";
+        stagedAttachments = [];
+        renderStage();
+        pushComposeHistory(content);
+        await refreshSessions();
+        await selectSession(newId);
+      } catch (err) {
+        alert((err && err.message) || String(err));
+      } finally {
+        forkInFlight = false;
+        setComposerEnabled(composerWanted);
+      }
+    });
+  }
+
   document.addEventListener("click", (e) => {
     if (!routePopoverOpen || !els.routePop) return;
     if (els.routePop.contains(e.target) || (els.send && els.send.contains(e.target))) return;

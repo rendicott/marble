@@ -1336,9 +1336,27 @@ a.icon-btn {
   opacity: 0.45;
   cursor: not-allowed;
 }
+#btn-fork {
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--border));
+  border-radius: 12px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 600;
+  padding: 0.55rem 0.9rem;
+  cursor: pointer;
+  min-width: 64px;
+  min-height: 44px;
+}
+#btn-fork:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
 .send-wrap {
   position: relative;
   display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
 }
 .route-popover {
   position: absolute;
@@ -1547,6 +1565,13 @@ a.icon-btn {
   /* Attach + Send already under the box; full-width actions on narrow screens */
   .composer-actions {
     width: 100%;
+  }
+  .send-wrap {
+    flex: 1;
+    min-width: 0;
+  }
+  #btn-fork {
+    flex: 0 0 auto;
   }
   #btn-send {
     flex: 1;
