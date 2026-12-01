@@ -443,6 +443,8 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 		s.handleSessionComputer(w, r, id)
 	case "overage-rescue":
 		s.handleOverageRescue(w, r, id)
+	case "fork":
+		s.handleSessionFork(w, r, id)
 	default:
 		http.NotFound(w, r)
 	}
