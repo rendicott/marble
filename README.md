@@ -4,7 +4,20 @@
 
 > **MVP status.** Marble is intentionally minimal. A process-wide CLI model is always available as fallback; additional models live in a **Settings catalog** (per-session + optional cron pin). Optional **Google OAuth** allowlist (shared full-admin sessions) and a **single writer** per memory directory. Expect sharp edges; design decisions live in [`adr/`](adr/).
 
-## What's new in v0.4.41
+## What's new in v0.4.42
+
+Highlights since **[v0.4.41](https://github.com/rendicott/marble/releases/tag/v0.4.41)**. No schema change. `marble.db` stays at schema **v16**, the memory index at **v2**.
+
+### Fork a session from the composer
+
+A **Fork** button sits beside Send. It copies the current session into a new one and, if the composer has text or attachments, posts them as the new session's first turn.
+
+- **The context comes along.** The fork inherits the transcript, model and provider, agent preset, agent cwd, reasoning effort, image limit, sinks and subprocess context. The new session's `parent_session_id` points at the source, and its title is `Fork · <source title>` capped at 120 runes.
+- **Empty composer forks silently.** With nothing typed, no turn starts — the button only creates the session. With text, that text becomes the first user message of the fork.
+- **`POST /api/sessions/{id}/fork`** takes `{"content":"", "attachment_ids":[], "agent_preset_id":""}`, all optional, and answers `201` with `{"session": …}`. A busy source is `409`, an unknown one `404`, a closed one `400`. The source session is never modified.
+- **The route carries an operator session.** It sits with the other `/api/sessions/{id}/…` subroutes and is not on the public path list.
+
+### Earlier — v0.4.41
 
 Highlights since **[v0.4.40](https://github.com/rendicott/marble/releases/tag/v0.4.40)**. No schema change. `marble.db` stays at schema **v16**.
 
@@ -1130,7 +1143,7 @@ Notable ADRs:
 
 ## Releases
 
-GitHub Actions builds **precompiled** binaries on version tags (`v*`). Latest tagged: **[v0.4.41](https://github.com/rendicott/marble/releases/tag/v0.4.41)**.
+GitHub Actions builds **precompiled** binaries on version tags (`v*`). Latest tagged: **[v0.4.42](https://github.com/rendicott/marble/releases/tag/v0.4.42)**.
 
 Desktop peer binaries are published from the peer repo: **[marble-desktop-peer releases](https://github.com/rendicott/marble-desktop-peer/releases)** (latest **[v0.2.2](https://github.com/rendicott/marble-desktop-peer/releases/tag/v0.2.2)** — region capture).
 
