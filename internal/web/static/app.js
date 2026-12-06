@@ -104,6 +104,17 @@
   let sessions = [];
   let activeId = null;
   let messages = [];
+  // Transcript window. The server pages with ?limit=&before= and reports
+  // total/has_more. transcriptPaged is false when a response lacks those
+  // fields (older server): then messages is the whole transcript.
+  let transcriptPaged = false;
+  let transcriptHasMore = false;
+  let transcriptTotal = 0;
+  let transcriptLoadingOlder = false;
+  let transcriptOlderFailed = false;
+  let olderLoadInFlight = false;
+  let transcriptEpoch = 0;
+  let transcriptAdjustingScroll = false;
   let es = null;
   let busy = false;
   let ctxSessionId = null;
@@ -260,6 +271,12 @@
 
   /** How close to the bottom counts as "following" the live stream. */
   const TRANSCRIPT_NEAR_BOTTOM_PX = 160;
+  /** Scroll within this many pixels of the top to fetch the previous page. */
+  const TRANSCRIPT_NEAR_TOP_PX = 240;
+  /** Tail page on session open. Busy polls use a smaller tail. */
+  const TRANSCRIPT_OPEN_LIMIT = 200;
+  const TRANSCRIPT_POLL_LIMIT = 50;
+  const TRANSCRIPT_OLDER_LIMIT = 200;
   /** When true, new events keep the viewport pinned to the bottom. */
   let transcriptPinnedToBottom = true;
 
@@ -280,10 +297,11 @@
   }
 
   function syncTranscriptPinFromScroll() {
-    if (suppressPinSync) return;
+    if (suppressPinSync || transcriptAdjustingScroll) return;
     // A geometry-driven scroll (rotation, URL bar) must not clear the pin.
     if (viewportSettling()) return;
     transcriptPinnedToBottom = isTranscriptNearBottom();
+    maybeLoadOlder();
   }
 
   if (els.transcript) {
@@ -1343,15 +1361,19 @@
   }
 
   /**
-   * @param {{ forceScroll?: boolean }} [opts]
-   * forceScroll: jump to bottom (session open / send). Otherwise keep place if user scrolled up.
+   * @param {{ forceScroll?: boolean, preserveScroll?: boolean }} [opts]
+   * forceScroll: jump to bottom (session open / send).
+   * preserveScroll: keep the same content under the viewport after a prepend
+   * (load older). Otherwise keep place if the user scrolled up.
    */
   function renderTranscript(opts) {
     const forceScroll = !!(opts && opts.forceScroll);
-    const pinBefore = transcriptPinnedToBottom;
+    const preserveScroll = !!(opts && opts.preserveScroll);
+    const pinBefore = !preserveScroll && transcriptPinnedToBottom;
     // Unchanged list (including a sync that only re-fetched): leave the DOM.
     if (transcriptDomMatchesPaint()) {
-      if (forceScroll || pinBefore) scrollTranscriptToBottom(true);
+      paintTranscriptBoundary();
+      if (!preserveScroll && (forceScroll || pinBefore)) scrollTranscriptToBottom(true);
       return;
     }
 
@@ -1361,6 +1383,8 @@
     mdUpgradeGen++;
     const gen = mdUpgradeGen;
 
+    transcriptAdjustingScroll = true;
+    try {
     // Preserve turn card node across transcript rebuilds
     detachTurnCard();
     lastPlacedTurnStart = null;
@@ -1399,8 +1423,20 @@
       renderTurnCard(turnProgress);
     }
     updateDensityButtons();
+    paintTranscriptBoundary();
 
-    if (forceScroll || pinBefore) {
+    if (preserveScroll && els.transcript) {
+      // Prepend grew the document above the viewport. Shift by the height
+      // delta so the reader stays on the same row. Allow a negative delta
+      // when a rebuild shrinks the top.
+      const delta = els.transcript.scrollHeight - prevHeight;
+      suppressPinSync = true;
+      els.transcript.scrollTop = Math.max(0, prevTop + delta);
+      transcriptPinnedToBottom = isTranscriptNearBottom();
+      requestAnimationFrame(() => {
+        suppressPinSync = false;
+      });
+    } else if (forceScroll || pinBefore) {
       scrollTranscriptToBottom(true);
     } else if (els.transcript) {
       // Keep the same content under the viewport after a rebuild (anchor by offset).
@@ -1410,6 +1446,9 @@
     }
 
     if (pending.length) scheduleMarkdownUpgrade(pending, gen);
+    } finally {
+      transcriptAdjustingScroll = false;
+    }
   }
 
   function scheduleMarkdownUpgrade(pending, gen) {
@@ -1881,7 +1920,7 @@
     if (!els.sinksPopover || !activeId) return;
     try {
       const [sess, settings] = await Promise.all([
-        api(`/api/sessions/${encodeURIComponent(activeId)}`),
+        api(sessionTranscriptURL(activeId, { limit: 1 })),
         api("/api/settings/sinks").catch(() => null),
       ]);
       const sum = (sess && sess.session) || {};
@@ -2441,6 +2480,318 @@
     return all;
   }
 
+  /** Drop paging state. Bumps the epoch so an in-flight older-page fetch cannot land. */
+  function resetTranscriptPaging() {
+    transcriptEpoch++;
+    transcriptPaged = false;
+    transcriptHasMore = false;
+    transcriptTotal = 0;
+    transcriptLoadingOlder = false;
+    transcriptOlderFailed = false;
+    olderLoadInFlight = false;
+  }
+
+  /**
+   * GET /api/sessions/{id} with an optional page. limit and before are omitted
+   * when unset so an older server still sees the unparameterized URL.
+   */
+  function sessionTranscriptURL(id, opts) {
+    let url = `/api/sessions/${encodeURIComponent(id)}`;
+    const q = [];
+    if (opts && opts.limit) q.push("limit=" + encodeURIComponent(String(opts.limit)));
+    if (opts && opts.before) q.push("before=" + encodeURIComponent(opts.before));
+    if (q.length) url += "?" + q.join("&");
+    return url;
+  }
+
+  /** True when this payload is a page (total + has_more), not the whole transcript. */
+  function responseIsPaged(data) {
+    return !!data && typeof data.total === "number" && typeof data.has_more === "boolean";
+  }
+
+  /**
+   * Rows minted only in the browser (SSE harness/error/attachment chips and the
+   * old synthetic thinking timeline). They are not in the server transcript, so
+   * they must not be used as a before= cursor.
+   */
+  function isEphemeralClientMessage(m) {
+    if (!m || !m.id) return true;
+    const id = String(m.id);
+    if (id.startsWith("think-") || id.startsWith("att-") || id.startsWith("err-")) return true;
+    if (/^h-\d+$/.test(id)) return true;
+    return false;
+  }
+
+  function oldestServerMessageId(list) {
+    const src = list || messages;
+    for (let i = 0; i < src.length; i++) {
+      if (!isEphemeralClientMessage(src[i])) return src[i].id;
+    }
+    return "";
+  }
+
+  function pageOverlaps(local, page) {
+    if (!local.length || !page.length) return true;
+    const ids = new Set();
+    for (let i = 0; i < page.length; i++) {
+      if (page[i] && page[i].id) ids.add(page[i].id);
+    }
+    for (let i = 0; i < local.length; i++) {
+      if (local[i] && local[i].id && ids.has(local[i].id)) return true;
+    }
+    return false;
+  }
+
+  function serverTranscriptCount(list) {
+    let n = 0;
+    const src = list || messages;
+    for (let i = 0; i < src.length; i++) {
+      if (!isEphemeralClientMessage(src[i])) n++;
+    }
+    return n;
+  }
+
+  function stashSessionThinking(id) {
+    const think = messages.filter((m) => m.role === "thinking" && !isSyntheticStatusThinking(m));
+    if (think.length) {
+      sessionThinking[id] = think;
+    } else if (sessionThinking[id]) {
+      sessionThinking[id] = sessionThinking[id].filter((m) => !isSyntheticStatusThinking(m));
+    }
+  }
+
+  function transcriptBoundaryText() {
+    if (!activeId || !messages.length) return "";
+    if (transcriptLoadingOlder) return "Loading older…";
+    if (transcriptOlderFailed && transcriptHasMore) return "Couldn't load older messages";
+    if (transcriptPaged && transcriptHasMore) return "Load older messages";
+    return "Start of transcript";
+  }
+
+  function onTranscriptBoundaryActivate() {
+    if (activeId) loadOlderMessages(activeId);
+  }
+
+  function paintTranscriptBoundary() {
+    if (!els.transcript) return;
+    const text = transcriptBoundaryText();
+    let el = els.transcript.querySelector(".transcript-boundary");
+    if (el && el.parentElement !== els.transcript) el = null;
+    if (!text) {
+      if (el) el.remove();
+      return;
+    }
+    if (!el) {
+      el = document.createElement("button");
+      el.type = "button";
+      el.className = "transcript-boundary";
+      els.transcript.insertBefore(el, els.transcript.firstChild);
+    }
+    if (el.textContent !== text) el.textContent = text;
+    const actionable = transcriptPaged && transcriptHasMore && !transcriptLoadingOlder;
+    el.classList.toggle("is-action", actionable);
+    el.disabled = !actionable;
+    el.onclick = actionable ? onTranscriptBoundaryActivate : null;
+  }
+
+  function rememberTranscriptPage(data, setHasMore) {
+    if (!responseIsPaged(data)) {
+      transcriptPaged = false;
+      transcriptHasMore = false;
+      transcriptTotal = (data && data.messages && data.messages.length) || 0;
+      return false;
+    }
+    transcriptPaged = true;
+    transcriptTotal = data.total;
+    if (setHasMore) transcriptHasMore = !!data.has_more;
+    return true;
+  }
+
+  /**
+   * mergeThinkingMessages reinserts every client thinking row. On a page that
+   * would pull an older thought up to the top of the window and break the
+   * before= cursor. Keep thoughts that are in this payload, plus (when
+   * keepWindowThinking) thoughts already on screen.
+   */
+  function mergePagedThinking(id, serverMsgs, keepWindowThinking) {
+    const allowed = new Set();
+    const lists = [serverMsgs || []];
+    if (keepWindowThinking) lists.push(messages);
+    for (let p = 0; p < lists.length; p++) {
+      const list = lists[p];
+      for (let i = 0; i < list.length; i++) {
+        const m = list[i];
+        if (m && m.id && m.role === "thinking") allowed.add(m.id);
+      }
+    }
+    if (sessionThinking[id]) {
+      sessionThinking[id] = sessionThinking[id].filter((m) => m && m.id && allowed.has(m.id));
+    }
+    return mergeThinkingMessages(serverMsgs);
+  }
+
+  /** Replace the window with a server payload. Keeps the sameMessageList guard. */
+  function replaceTranscriptFromServer(id, serverMsgs, renderOpts, paged) {
+    stashSessionThinking(id);
+    const merged = paged
+      ? mergePagedThinking(id, serverMsgs || [], false)
+      : mergeThinkingMessages(serverMsgs || []);
+    if (!sameMessageList(messages, merged)) {
+      messages = merged;
+      renderTranscript(renderOpts || { forceScroll: false });
+    } else {
+      paintTranscriptBoundary();
+    }
+  }
+
+  /**
+   * Fold a tail page into the loaded window. Does not drop older pages the
+   * user already scrolled up to. A poll's has_more is "older than this tail",
+   * not "older than our window", so callers must not copy it onto
+   * transcriptHasMore.
+   */
+  function appendTranscriptTail(id, tail) {
+    stashSessionThinking(id);
+    const tailById = new Map();
+    for (let i = 0; i < tail.length; i++) {
+      const m = tail[i];
+      if (m && m.id) tailById.set(m.id, m);
+    }
+    const seen = new Set();
+    const base = [];
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i];
+      if (!m || m.role === "thinking" || isEphemeralClientMessage(m)) continue;
+      if (m.id && seen.has(m.id)) continue;
+      if (m.id) seen.add(m.id);
+      const newer = m.id ? tailById.get(m.id) : null;
+      if (newer) base.push(Object.assign({}, m, newer, { _expanded: m._expanded }));
+      else base.push(m);
+    }
+    for (let i = 0; i < tail.length; i++) {
+      const m = tail[i];
+      if (!m || m.role === "thinking" || isEphemeralClientMessage(m)) continue;
+      if (m.id && seen.has(m.id)) continue;
+      if (m.id) seen.add(m.id);
+      base.push(m);
+    }
+    const serverThink = [];
+    for (let i = 0; i < tail.length; i++) {
+      const m = tail[i];
+      if (m && m.role === "thinking" && !isEphemeralClientMessage(m)) serverThink.push(m);
+    }
+    const merged = mergePagedThinking(id, base.concat(serverThink), true);
+    if (!sameMessageList(messages, merged)) {
+      messages = merged;
+      renderTranscript({ forceScroll: false });
+    }
+  }
+
+  function applySessionRuntime(sum) {
+    const wasBusy = busy;
+    busy = !!(sum && sum.busy);
+    if (sum && sum.status === "closed") {
+      setStatus("closed");
+      setBusyPoll(false);
+    } else if (busy) {
+      setStatus(
+        turnProgress && turnProgress.active ? turnProgress.phase || "running" : "running"
+      );
+      setBusyPoll(true);
+    } else {
+      if (wasBusy || (turnProgress && turnProgress.active)) {
+        setStatus("idle");
+      }
+      setBusyPoll(false);
+    }
+    setComposerEnabled(!sum || sum.status !== "closed");
+  }
+
+  function maybeLoadOlder() {
+    if (transcriptAdjustingScroll || suppressPinSync) return;
+    if (!transcriptPaged || !transcriptHasMore || transcriptOlderFailed) return;
+    if (olderLoadInFlight || syncInFlight) return;
+    if (!els.transcript || !activeId || !messages.length) return;
+    // A short page is both "at the top" and pinned to the bottom. Don't
+    // auto-fetch on open; the boundary control covers that case.
+    if (isTranscriptNearBottom()) return;
+    if (els.transcript.scrollTop > TRANSCRIPT_NEAR_TOP_PX) return;
+    loadOlderMessages(activeId);
+  }
+
+  async function loadOlderMessages(id) {
+    if (!id || id !== activeId) return;
+    if (!transcriptPaged || !transcriptHasMore) return;
+    if (olderLoadInFlight || syncInFlight) return;
+    const before = oldestServerMessageId(messages);
+    if (!before) {
+      transcriptHasMore = false;
+      paintTranscriptBoundary();
+      return;
+    }
+    const epoch = transcriptEpoch;
+    olderLoadInFlight = true;
+    transcriptLoadingOlder = true;
+    transcriptOlderFailed = false;
+    paintTranscriptBoundary();
+    try {
+      const data = await api(sessionTranscriptURL(id, { before: before, limit: TRANSCRIPT_OLDER_LIMIT }));
+      if (id !== activeId || epoch !== transcriptEpoch) return;
+      if (!responseIsPaged(data)) {
+        // Older server ignored the cursor and returned the whole transcript.
+        transcriptPaged = false;
+        transcriptHasMore = false;
+        replaceTranscriptFromServer(id, data.messages || [], { forceScroll: false });
+        return;
+      }
+      transcriptTotal = data.total;
+      const older = data.messages || [];
+      if (!older.length) {
+        transcriptHasMore = false;
+        return;
+      }
+      transcriptHasMore = !!data.has_more;
+      stashSessionThinking(id);
+      const seen = new Set();
+      const localBase = [];
+      for (let i = 0; i < messages.length; i++) {
+        const m = messages[i];
+        if (!m || m.role === "thinking" || isEphemeralClientMessage(m)) continue;
+        if (m.id && seen.has(m.id)) continue;
+        if (m.id) seen.add(m.id);
+        localBase.push(m);
+      }
+      const olderBase = [];
+      for (let i = 0; i < older.length; i++) {
+        const m = older[i];
+        if (!m || m.role === "thinking" || isEphemeralClientMessage(m)) continue;
+        if (m.id && seen.has(m.id)) continue;
+        if (m.id) seen.add(m.id);
+        olderBase.push(m);
+      }
+      const serverThink = [];
+      const thinkSrc = older.concat(messages);
+      for (let i = 0; i < thinkSrc.length; i++) {
+        const m = thinkSrc[i];
+        if (m && m.role === "thinking" && !isEphemeralClientMessage(m)) serverThink.push(m);
+      }
+      const merged = mergePagedThinking(id, olderBase.concat(localBase).concat(serverThink), true);
+      if (!sameMessageList(messages, merged)) {
+        messages = merged;
+        renderTranscript({ preserveScroll: true });
+      }
+    } catch {
+      if (id === activeId && epoch === transcriptEpoch) transcriptOlderFailed = true;
+    } finally {
+      if (epoch === transcriptEpoch) {
+        transcriptLoadingOlder = false;
+        olderLoadInFlight = false;
+        paintTranscriptBoundary();
+        maybeLoadOlder();
+      }
+    }
+  }
+
   function appendMessage(m) {
     if (m.id && messages.some((x) => x.id === m.id)) return;
     messages.push(m);
@@ -2449,6 +2800,7 @@
     if (m.role === "user") lastPlacedTurnStart = null;
     els.transcript.appendChild(bubbleEl(m));
     paintedTranscriptSig = transcriptPaintSig();
+    paintTranscriptBoundary();
     // While a turn is live, keep progress + live thinking under tools/harness.
     if (
       turnProgress &&
@@ -2469,65 +2821,89 @@
    * SSE has no catch-up: reconnects and full event buffers can miss the final
    * assistant message after a tool loop — this is the recovery path.
    */
-  async function syncTranscript(id) {
+  async function syncTranscript(id, opts) {
     if (!id || id !== activeId) return;
-    if (syncInFlight) return;
+    if (syncInFlight || olderLoadInFlight) return;
     syncInFlight = true;
+    const epoch = transcriptEpoch;
+    const replaceTail = !!(opts && opts.replaceTail);
     try {
-      const data = await api(`/api/sessions/${encodeURIComponent(id)}`);
-      if (id !== activeId) return;
-      const serverMsgs = data.messages || [];
+      // Busy poll asks for a short tail. A caller that just changed history
+      // (for example /trim) replaces the window with the open-sized tail.
+      // When the server did not page us, keep fetching the whole transcript.
+      const data = await api(
+        transcriptPaged
+          ? sessionTranscriptURL(id, {
+              limit: replaceTail ? TRANSCRIPT_OPEN_LIMIT : TRANSCRIPT_POLL_LIMIT,
+            })
+          : `/api/sessions/${encodeURIComponent(id)}`
+      );
+      if (id !== activeId || epoch !== transcriptEpoch) return;
       const sum = data.session || {};
 
-      const lastLocal = messages.length ? messages[messages.length - 1] : null;
-      const lastServer = serverMsgs.length ? serverMsgs[serverMsgs.length - 1] : null;
-      const sameLen = messages.length === serverMsgs.length;
-      const sameTail =
-        (!lastLocal && !lastServer) ||
-        (lastLocal && lastServer && lastLocal.id && lastLocal.id === lastServer.id);
-
-      if (!sameLen || !sameTail) {
-        // Preserve harness CoT thinking rows only (drop old synthetic status timelines)
-        const think = messages.filter(
-          (m) => m.role === "thinking" && !isSyntheticStatusThinking(m),
-        );
-        if (think.length) {
-          sessionThinking[id] = think;
-        } else if (sessionThinking[id]) {
-          sessionThinking[id] = sessionThinking[id].filter(
-            (m) => !isSyntheticStatusThinking(m),
-          );
+      if (!responseIsPaged(data)) {
+        // No total/has_more: this is the full transcript (older server, or we
+        // never asked for a page). Fall back to the pre-pagination reconcile.
+        transcriptPaged = false;
+        transcriptHasMore = false;
+        const serverMsgs = data.messages || [];
+        const lastLocal = messages.length ? messages[messages.length - 1] : null;
+        const lastServer = serverMsgs.length ? serverMsgs[serverMsgs.length - 1] : null;
+        const sameLen = messages.length === serverMsgs.length;
+        const sameTail =
+          (!lastLocal && !lastServer) ||
+          (lastLocal && lastServer && lastLocal.id && lastLocal.id === lastServer.id);
+        if (!sameLen || !sameTail) {
+          replaceTranscriptFromServer(id, serverMsgs, { forceScroll: false });
         }
-        const merged = mergeThinkingMessages(serverMsgs);
-        // Local thinking rows make the server payload look shorter even when
-        // the painted list is unchanged. Don't wipe the transcript then.
-        if (!sameMessageList(messages, merged)) {
-          messages = merged;
-          renderTranscript({ forceScroll: false });
-        }
+        applySessionRuntime(sum);
+        return;
       }
 
-      const wasBusy = busy;
-      busy = !!sum.busy;
-      if (sum.status === "closed") {
-        setStatus("closed");
-        setBusyPoll(false);
-      } else if (busy) {
-        setStatus(
-          turnProgress && turnProgress.active ? turnProgress.phase || "running" : "running"
-        );
-        setBusyPoll(true);
-      } else {
-        if (wasBusy || (turnProgress && turnProgress.active)) {
-          setStatus("idle");
-        }
-        setBusyPoll(false);
+      transcriptPaged = true;
+      transcriptTotal = data.total;
+      let tail = data.messages || [];
+
+      if (replaceTail) {
+        rememberTranscriptPage(data, true);
+        replaceTranscriptFromServer(id, tail, { forceScroll: true }, true);
+        applySessionRuntime(sum);
+        return;
       }
-      setComposerEnabled(sum.status !== "closed");
+
+      // A burst larger than the poll page would leave a hole if we only
+      // appended ids. Widen once; if the open-sized tail still misses the
+      // loaded window, show that tail rather than a gap.
+      if (messages.length && tail.length && !pageOverlaps(messages, tail)) {
+        const wide = await api(sessionTranscriptURL(id, { limit: TRANSCRIPT_OPEN_LIMIT }));
+        if (id !== activeId || epoch !== transcriptEpoch) return;
+        if (!responseIsPaged(wide)) {
+          transcriptPaged = false;
+          transcriptHasMore = false;
+          replaceTranscriptFromServer(id, wide.messages || [], { forceScroll: false });
+          applySessionRuntime((wide && wide.session) || sum);
+          return;
+        }
+        transcriptTotal = wide.total;
+        const wideMsgs = wide.messages || [];
+        if (!pageOverlaps(messages, wideMsgs)) {
+          rememberTranscriptPage(wide, true);
+          replaceTranscriptFromServer(id, wideMsgs, { forceScroll: transcriptPinnedToBottom }, true);
+          applySessionRuntime(sum);
+          return;
+        }
+        tail = wideMsgs;
+      }
+
+      appendTranscriptTail(id, tail);
+      if (serverTranscriptCount(messages) >= transcriptTotal) transcriptHasMore = false;
+      paintTranscriptBoundary();
+      applySessionRuntime(sum);
     } catch {
       /* ignore transient errors */
     } finally {
       syncInFlight = false;
+      if (id === activeId && epoch === transcriptEpoch) maybeLoadOlder();
     }
   }
 
@@ -2891,6 +3267,8 @@
     if (els.agentCwdRow) els.agentCwdRow.hidden = true;
     if (window.MarblePending) window.MarblePending.setSession(id);
     setBusyPoll(false);
+    resetTranscriptPaging();
+    const transcriptOpenEpoch = transcriptEpoch;
     pendingConfirms = {};
     liveThinkSeg = null;
     hideThinkingLive();
@@ -2901,10 +3279,15 @@
     if (!(opts && opts.skipURL)) {
       syncURLToSession(id, { replace: !!(opts && opts.replaceURL) });
     }
-    const data = await api(`/api/sessions/${id}`);
+    const data = await api(sessionTranscriptURL(id, { limit: TRANSCRIPT_OPEN_LIMIT }));
+    if (id !== activeId || transcriptOpenEpoch !== transcriptEpoch) return;
     const sum = data.session || {};
     setMainTitle(sum, id);
-    messages = mergeThinkingMessages(data.messages || []);
+    rememberTranscriptPage(data, true);
+    transcriptOlderFailed = false;
+    messages = responseIsPaged(data)
+      ? mergePagedThinking(id, data.messages || [], false)
+      : mergeThinkingMessages(data.messages || []);
     busy = !!sum.busy;
     setStatus(sum.status === "closed" ? "closed" : busy ? "running" : "idle");
     // Reasoning effort: session field, else last local default
@@ -3007,6 +3390,7 @@
         activeId = null;
         if (window.MarblePending) window.MarblePending.setSession(null);
         messages = [];
+        resetTranscriptPaging();
         renderTranscript({ forceScroll: true });
         setComposerEnabled(false);
         setSessionInfoEnabled(false);
@@ -3097,6 +3481,7 @@
             activeId = null;
             if (window.MarblePending) window.MarblePending.setSession(null);
             messages = [];
+            resetTranscriptPaging();
             renderTranscript({ forceScroll: true });
             setComposerEnabled(false);
             setSessionInfoEnabled(false);
@@ -3151,7 +3536,7 @@
       } catch (e) {
         alert(e.message || String(e));
         try {
-          const data = await api(`/api/sessions/${encodeURIComponent(activeId)}`);
+          const data = await api(sessionTranscriptURL(activeId, { limit: 1 }));
           const sum = (data && data.session) || {};
           savedAgentCWD = sum.agent_cwd || "";
           setSessionModelPicker(sum.model_id || "", busy, sum.agent_preset_id || "");
@@ -3819,8 +4204,77 @@
     });
   }
 
+  // Slash commands never become a model prompt. /trim [N] calls the trim
+  // endpoint; anything else starting with / shows the command list.
+  function parseSlashCommand(raw) {
+    const parts = String(raw || "").trim().split(/\s+/);
+    const cmd = (parts[0] || "").toLowerCase();
+    if (cmd === "/trim") {
+      if (parts.length === 1) return {};
+      if (parts.length === 2 && /^[0-9]+$/.test(parts[1])) {
+        const n = Number(parts[1]);
+        if (n >= 2 && n <= 500) return { keepLast: n };
+        return { error: "/trim N keeps 2–500 trailing messages. Available: /trim [N]" };
+      }
+      return { error: "Usage: /trim [N]. Available: /trim [N]" };
+    }
+    return { error: "Unknown command. Available: /trim [N]" };
+  }
+
+  function formatTrimReport(res) {
+    const n = (v) => (v == null ? "?" : String(v));
+    return (
+      (res && res.action ? res.action : "trim") +
+      " · " + n(res && res.before_count) + " → " + n(res && res.after_count) +
+      " messages · " + n(res && res.before_bytes) + " → " + n(res && res.after_bytes) + " bytes"
+    );
+  }
+
+  let slashInFlight = false;
+  async function runSlashCommand(raw) {
+    if (slashInFlight) return;
+    if (!activeId) {
+      setOverageError("Open a session before using a command. Available: /trim [N]");
+      return;
+    }
+    const parsed = parseSlashCommand(raw);
+    if (parsed.error) {
+      setOverageError(parsed.error);
+      return;
+    }
+    const body = {};
+    if (parsed.keepLast != null) body.keep_last = parsed.keepLast;
+    slashInFlight = true;
+    try {
+      const res = await api(`/api/sessions/${encodeURIComponent(activeId)}/trim`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      els.input.value = "";
+      composeHistIdx = -1;
+      composeDraftBackup = "";
+      pushComposeHistory(raw);
+      await syncTranscript(activeId, { replaceTail: true });
+      try {
+        await refreshSessions();
+      } catch {
+        /* sidebar counts are best-effort */
+      }
+      setOverageError(formatTrimReport(res));
+    } catch (err) {
+      setOverageError((err && err.message) || String(err));
+    } finally {
+      slashInFlight = false;
+    }
+  }
+
   els.form.addEventListener("submit", async (e) => {
     e.preventDefault();
+    const content = els.input.value.trim();
+    if (content.startsWith("/")) {
+      await runSlashCommand(content);
+      return;
+    }
     if (!activeId || busy || attachUploading > 0) return;
     if (agentRouteSelected()) {
       try {
@@ -3830,7 +4284,6 @@
         return;
       }
     }
-    const content = els.input.value.trim();
     if (!content && !stagedAttachments.length) return;
     const ids = stagedAttachments.map((a) => a.id);
     pushComposeHistory(content);

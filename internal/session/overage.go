@@ -62,8 +62,9 @@ func projectsToHistory(role string) bool {
 }
 
 // newestHarnessMarker is the newest harness row, whitespace-trimmed and
-// capped at 1500 characters, ready to append to the leading system message.
-// Empty when there is no harness row.
+// capped, ready to append to the leading system message.
+// Empty when there is no harness row. A "[compacted history]" block uses a
+// higher cap so a trim summary survives reload as one system message.
 func newestHarnessMarker(msgs []memory.TranscriptMessage) string {
 	var content string
 	for _, m := range msgs {
@@ -72,14 +73,22 @@ func newestHarnessMarker(msgs []memory.TranscriptMessage) string {
 		}
 		content = m.Content
 	}
+	return capHarnessMarker(content)
+}
+
+func capHarnessMarker(content string) string {
 	content = strings.TrimSpace(content)
 	if content == "" {
 		return ""
 	}
-	if len(content) <= harnessMarkerMax {
+	max := harnessMarkerMax
+	if strings.HasPrefix(content, compactedHistoryPrefix) || strings.HasPrefix(content, "[compacted history]") {
+		max = compactMarkerMax
+	}
+	if len(content) <= max {
 		return content
 	}
-	content = content[:harnessMarkerMax]
+	content = content[:max]
 	for len(content) > 0 && !utf8.ValidString(content) {
 		content = content[:len(content)-1]
 	}

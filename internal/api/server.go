@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -396,7 +397,18 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sess, err := s.Registry.EnsureLoaded(id)
+	// A session open may cold-trim; subroutes must not, because GET /trim is a
+	// preview and a load side effect would mutate what it promised not to change.
+	coldTrim := len(parts) == 1 && r.Method == http.MethodGet
+	var (
+		sess *session.Session
+		err  error
+	)
+	if coldTrim {
+		sess, err = s.Registry.EnsureLoaded(id)
+	} else {
+		sess, err = s.Registry.EnsureLoadedNoTrim(id)
+	}
 	if err != nil {
 		http.Error(w, "session not found", http.StatusNotFound)
 		return
@@ -415,10 +427,20 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 					sum.ImageLimit = sess.ImageLimitFor(em)
 				}
 			}
+			msgs, total, hasMore, paginated, bad := sessionTranscriptPage(sess, r)
+			if bad != "" {
+				http.Error(w, bad, http.StatusBadRequest)
+				return
+			}
+			// message_count stays the full transcript length (Summary), not the page.
 			out := map[string]interface{}{
 				"session":         sum,
-				"messages":        sess.UIMessages(),
+				"messages":        msgs,
 				"model_effective": me,
+			}
+			if paginated {
+				out["total"] = total
+				out["has_more"] = hasMore
 			}
 			if s.Sinks != nil {
 				out["sinks"] = s.Sinks.PublicSinks()
@@ -445,9 +467,49 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 		s.handleOverageRescue(w, r, id)
 	case "fork":
 		s.handleSessionFork(w, r, id)
+	case "trim":
+		s.handleSessionTrim(w, r, id)
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// sessionTranscriptPage reads ?limit=&before= for GET /api/sessions/{id}.
+// With neither param it returns the full transcript and paginated=false so
+// the response shape stays {session, messages, model_effective, sinks}.
+// limit <= 0 and an unknown before id are rejected. limit absent with before
+// set returns every row strictly before that id.
+func sessionTranscriptPage(sess *session.Session, r *http.Request) (msgs []session.Message, total int, hasMore, paginated bool, bad string) {
+	q := r.URL.Query()
+	_, limitSet := q["limit"]
+	_, beforeSet := q["before"]
+	if !limitSet && !beforeSet {
+		return sess.UIMessages(), 0, false, false, ""
+	}
+	limit := 0
+	if limitSet {
+		n, err := strconv.Atoi(q.Get("limit"))
+		if err != nil || n <= 0 {
+			return nil, 0, false, true, "bad limit"
+		}
+		limit = n
+	}
+	before := ""
+	if beforeSet {
+		before = q.Get("before")
+		if before == "" {
+			return nil, 0, false, true, "bad before"
+		}
+	}
+	var ok bool
+	msgs, total, hasMore, ok = sess.UIMessagesWindow(limit, before)
+	if !ok {
+		return nil, 0, false, true, "before not found"
+	}
+	if msgs == nil {
+		msgs = []session.Message{}
+	}
+	return msgs, total, hasMore, true, ""
 }
 
 // handleSessionInfo serves GET /api/sessions/{id}/info (ADR-0008).

@@ -290,8 +290,21 @@ func (r *Registry) Get(id string) (*Session, bool) {
 	return s, ok
 }
 
-// EnsureLoaded loads a session from disk into the live map if needed.
+// EnsureLoaded loads a session from disk into the live map if needed, and
+// cold-open trims it when it is oversized. Callers that only read or preview
+// must use ensureLoadedNoTrim so a GET does not mutate (see Trim dry-run).
 func (r *Registry) EnsureLoaded(id string) (*Session, error) {
+	return r.ensureLoaded(id, true)
+}
+
+// EnsureLoadedNoTrim loads a session without the cold-open trim side effect.
+// Read-only and preview subroutes must use this: a GET that reports dry_run
+// must not mutate the transcript.
+func (r *Registry) EnsureLoadedNoTrim(id string) (*Session, error) {
+	return r.ensureLoaded(id, false)
+}
+
+func (r *Registry) ensureLoaded(id string, coldTrim bool) (*Session, error) {
 	if s, ok := r.Get(id); ok {
 		return s, nil
 	}
@@ -317,6 +330,15 @@ func (r *Registry) EnsureLoaded(id string) (*Session, error) {
 	}
 	r.sessions[id] = s
 	r.mu.Unlock()
+	// Cold-open trim runs outside r.mu. trimLoaded takes BeginExclusive
+	// (the same turn lock as postMessage) and persists, so holding r.mu
+	// here would invert the lock order. The session looks busy for that
+	// window and a concurrent postMessage is rejected; below the size
+	// threshold AutoTrimIfIdle returns without taking the lock.
+	// Skipped for preview/read loads: a GET must not mutate the transcript.
+	if coldTrim {
+		r.AutoTrimIfIdle(s)
+	}
 	r.syncSessionRow(s)
 	r.notifyOpen(s)
 	return s, nil

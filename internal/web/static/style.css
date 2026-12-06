@@ -842,6 +842,28 @@ a.icon-btn {
   min-height: 0;
 }
 
+.transcript-boundary {
+  flex: 0 0 auto;
+  align-self: center;
+  margin: 0;
+  padding: 0.1rem 0.4rem;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.75rem;
+  line-height: 1.3;
+}
+.transcript-boundary:disabled {
+  opacity: 1;
+  cursor: default;
+}
+.transcript-boundary.is-action {
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
 /* Floating "↓ Latest": a zero-height flex slot keeps layout untouched while the
    pill floats just above the composer, overlapping the transcript's last line. */
 .jump-bottom-slot {

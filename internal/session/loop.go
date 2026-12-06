@@ -88,6 +88,12 @@ func (r *Runner) postMessage(s *Session, text string, continuation bool, actor *
 	if !s.tryBeginTurn() {
 		return false
 	}
+	// A human message starts a new tool-row budget. Continuations do not:
+	// auto-continue would otherwise reset MaxToolIters and let a poll loop
+	// mint another full budget (session 0whrek7q5t).
+	if !continuation {
+		s.resetToolChain()
+	}
 	s.setTurnOpts(opts)
 	if r.Reg != nil && r.Reg.OnSessionBusy != nil {
 		r.Reg.OnSessionBusy(s.ID)
@@ -192,6 +198,16 @@ func (r *Runner) postMessage(s *Session, text string, continuation bool, actor *
 
 func (r *Runner) runTurn(s *Session) {
 	defer func() {
+		// Size guardrail at turn end, while this goroutine still holds busy.
+		// The per-iteration check covers a runaway that is still going.
+		if r.Reg != nil {
+			if res, err := r.Reg.autoTrimInTurn(s); err != nil {
+				r.advisory(s, "[harness] auto-trim failed: "+err.Error())
+			} else if res.Action == "trimmed" {
+				r.advisory(s, fmt.Sprintf("[harness] auto-trim: stubbed %d tool rows (%d → %d bytes)",
+					res.StubbedMessages, res.BeforeBytes, res.AfterBytes))
+			}
+		}
 		s.endTurn()
 		// Let other harnesses use any desktop peer this turn locked.
 		if r.Tools != nil && r.Tools.PeerHub != nil {
@@ -362,6 +378,19 @@ func (r *Runner) runTurn(s *Session) {
 
 		s.setIter(iter)
 
+		// Tool-row cap spans auto-continue. nearMaxToolIters would schedule
+		// another full budget; once the chain is exhausted, stop instead.
+		if chain := s.toolChainCount(); stopForToolChain(chain, hard) {
+			reason := toolChainStopReason(chain, hard)
+			r.forceEndAssistant(s, reason, "continue")
+			s.finalizeTurnProgress("error", reason)
+			s.publish(Event{Type: "error", Error: reason})
+			if r.Reg != nil {
+				r.Reg.logEvent(s, "error", "", reason, "", "", "", nil, nil, nil, nil, nil, "", reason)
+			}
+			return
+		}
+
 		// Near max tool iters: hard-stop + force schedule_continuation (do not die mid-work).
 		if r.nearMaxToolIters(hard, iter, toolRounds) {
 			reason := fmt.Sprintf(
@@ -382,6 +411,18 @@ func (r *Runner) runTurn(s *Session) {
 					elapsed.Round(time.Second), r.Cfg.SoftWall,
 				))
 				softWallLastAt = time.Now()
+			}
+		}
+
+		// Same trigger point as auto-compact, but on transcript size rather than
+		// token ratio. A session can be under the token budget and still be
+		// too large to marshal for the UI.
+		if r.Reg != nil {
+			if res, err := r.Reg.autoTrimInTurn(s); err != nil {
+				r.advisory(s, "[harness] auto-trim failed: "+err.Error())
+			} else if res.Action == "trimmed" {
+				r.advisory(s, fmt.Sprintf("[harness] auto-trim: stubbed %d tool rows (%d → %d bytes)",
+					res.StubbedMessages, res.BeforeBytes, res.AfterBytes))
 			}
 		}
 
@@ -749,6 +790,16 @@ func (r *Runner) runTurn(s *Session) {
 					r.advisory(s, omitNote)
 				}
 				s.publish(Event{Type: "message", Message: &tm})
+				if stopForToolChain(s.addToolChain(1), hard) {
+					reason := toolChainStopReason(s.toolChainCount(), hard)
+					r.forceEndAssistant(s, reason, "continue")
+					s.finalizeTurnProgress("error", reason)
+					s.publish(Event{Type: "error", Error: reason})
+					if r.Reg != nil {
+						r.Reg.logEvent(s, "error", "", reason, "", "", "", nil, nil, nil, nil, nil, "", reason)
+					}
+					return
+				}
 			}
 			continue
 		}
@@ -1233,7 +1284,7 @@ Be dense but complete. Output markdown summary only.\n\n%s`, style, src)
 	// A second system message after the first used to break strict backends with:
 	// "System message must be at the beginning" when soul/advisories also inject system
 	// roles and/or when trim reordered the stream (session 0wc75qxv9y /compact).
-	compactBlock := "[compacted history]\n" + summary
+	compactBlock := compactedHistoryPrefix + summary
 	newHist := make([]model.Message, 0, 1+len(keep))
 	if len(system) > 0 {
 		base := system[0]

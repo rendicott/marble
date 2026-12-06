@@ -41,6 +41,15 @@ func TestSearchPathStaysOperatorAuth(t *testing.T) {
 	if isPublicPath("/api/sessions/search") {
 		t.Fatal("GET /api/sessions/search must not be a public path")
 	}
+	for _, p := range []string{
+		"/api/sessions/abc/trim",
+		"/api/sessions/abc/overage-rescue",
+		"/api/sessions/abc/fork",
+	} {
+		if isPublicPath(p) {
+			t.Fatalf("%s must not be a public path", p)
+		}
+	}
 	if isPublicPath("/api/tool-log") || isPublicPath("/api/tool-log/stats") {
 		t.Fatal("tool log must not be a public path")
 	}

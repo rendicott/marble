@@ -193,7 +193,12 @@ type Session struct {
 	dirty   bool
 	subs    map[chan Event]struct{}
 	seq     int
-	turn    turnControl // ADR-0010 live / last-turn progress
+	// toolChain counts tool results since the last human message.
+	// Auto-continue starts a new per-turn budget; this count does not reset then.
+	// In-memory only. A restart clears the runaway guard. Persisting it would
+	// add a field to the session markdown contract (LoadFromDoc / sessionrepair).
+	toolChain int
+	turn      turnControl // ADR-0010 live / last-turn progress
 
 	lastPeerAction   string
 	lastPeerActionAt time.Time
@@ -349,6 +354,42 @@ func (s *Session) UIMessages() []Message {
 	out := make([]Message, len(s.ui))
 	copy(out, s.ui)
 	return out
+}
+
+// UIMessagesWindow returns a page of the UI transcript.
+// limit <= 0 means the caller asked for a bounded page and should be rejected
+// upstream; this helper treats limit <= 0 as the whole slice up to end.
+// beforeID, when set, is the exclusive end: that message and everything after
+// it are omitted. ok is false when beforeID is not in the transcript.
+// hasMore is true when older messages sit before the returned page.
+func (s *Session) UIMessagesWindow(limit int, beforeID string) (page []Message, total int, hasMore, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	total = len(s.ui)
+	end := total
+	if beforeID != "" {
+		end = -1
+		for i := range s.ui {
+			if s.ui[i].ID == beforeID {
+				end = i
+				break
+			}
+		}
+		if end < 0 {
+			return nil, total, false, false
+		}
+	}
+	if limit <= 0 || limit > end {
+		limit = end
+	}
+	start := end - limit
+	if start < 0 {
+		start = 0
+	}
+	hasMore = start > 0
+	page = make([]Message, end-start)
+	copy(page, s.ui[start:end])
+	return page, total, hasMore, true
 }
 
 // eventBufSize is large enough for a multi-tool turn's burst of progress
@@ -700,7 +741,9 @@ func (s *Session) loadFromDocLocked(doc *memory.SessionDoc) {
 		// Reload image references into multimodal history (ADR-0019); the
 		// per-request image limit decides how many are actually sent.
 		// overage-rescue: a pure omit stays in the UI only. A stub replaces the body.
-		if projectsToHistory(m.Role) && !(m.ModelOmit != "" && m.ModelStub == "") {
+		// trim: ModelOmit "trim" keeps the one-line ModelStub in the UI and
+		// drops the row here. Projecting every stub would rebuild the blow-up.
+		if projectsToHistory(m.Role) && !dropsFromHistory(m.ModelOmit, m.ModelStub) {
 			histContent := historyContentFromUIMessage(um)
 			if m.ModelStub != "" {
 				histContent = model.ContentFromText(m.ModelStub)
@@ -738,6 +781,43 @@ func (s *Session) loadFromDocLocked(doc *memory.SessionDoc) {
 	s.dirty = false
 	s.busy = false
 	s.rebuildSearchLocked()
+}
+
+// rebuildHistoryFromUILocked replaces model history from the UI slice.
+// One leading system message: the default prompt plus the newest harness
+// marker. Caller holds s.mu. busy, dirty, and message ids are left alone.
+func (s *Session) rebuildHistoryFromUILocked() {
+	s.history = []model.Message{{Role: "system", Content: model.ContentFromText(defaultSystemPrompt)}}
+	var marker string
+	for _, um := range s.ui {
+		if um.Role == "harness" {
+			marker = strings.TrimSpace(um.Content)
+		}
+		if !projectsToHistory(um.Role) || dropsFromHistory(um.ModelOmit, um.ModelStub) {
+			continue
+		}
+		histContent := historyContentFromUIMessage(um)
+		if um.ModelStub != "" {
+			histContent = model.ContentFromText(um.ModelStub)
+		}
+		switch um.Role {
+		case "user":
+			s.history = append(s.history, model.Message{Role: "user", Content: histContent})
+		case "assistant":
+			s.history = append(s.history, model.Message{Role: "assistant", Content: histContent})
+		case "tool":
+			s.history = append(s.history, model.Message{
+				Role:       "tool",
+				Content:    histContent,
+				Name:       um.ToolName,
+				ToolCallID: um.ToolCallID,
+			})
+		}
+	}
+	if marker = capHarnessMarker(marker); marker != "" && len(s.history) > 0 && s.history[0].Role == "system" {
+		base := strings.TrimSpace(s.history[0].Content.PlainText())
+		s.history[0].Content = model.ContentFromText(base + "\n\n" + marker)
+	}
 }
 
 // historyContentFromUIMessage rebuilds model Content from a reloaded UI message:
