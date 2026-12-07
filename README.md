@@ -4,6 +4,23 @@
 
 > **MVP status.** Marble is intentionally minimal. A process-wide CLI model is always available as fallback; additional models live in a **Settings catalog** (per-session + optional cron pin). Optional **Google OAuth** allowlist (shared full-admin sessions) and a **single writer** per memory directory. Expect sharp edges; design decisions live in [`adr/`](adr/).
 
+## What's new in v0.4.43
+
+Highlights since **[v0.4.42](https://github.com/rendicott/marble/releases/tag/v0.4.42)**. No schema change. `marble.db` stays at schema **v16**, the memory index at **v2**.
+
+### Recover long sessions: `/trim`, and a paged transcript
+
+A session that accumulates tens of thousands of rows lags the UI regardless of how healthy its token budget is. Auto-compaction only rewrites the **model** projection; the transcript the browser renders and the API marshals was never trimmed, so a runaway poll loop could leave a session at 14,000 messages and 6.6 MB while the model sat comfortably under budget.
+
+- **`/trim [N]` in the composer.** Collapses old tool rows into one-line stubs and keeps the last `N` trailing rows untouched (2–500, default 80). Unknown `/commands` now show usage instead of being sent to the model as a prompt.
+- **Rows are replaced, not deleted.** Ids stay stable and nothing is reordered, so a trim is safe to repeat and survives reload. The count goes **up by one** — the digest row. Original bodies move to `backups/trim/<id>/`.
+- **Trimmed rows leave the model context entirely**, rather than reappearing as thousands of stubs. A single `[compacted history]` digest replaces them.
+- **`GET`/`POST /api/sessions/{id}/trim`.** `GET` is a dry-run preview and mutates nothing; `POST` applies, taking `{"keep_last":N,"summarize":bool,"dry_run":bool}`. Busy is `409`, closed is `400`, unknown is `404`.
+- **The transcript is now paged.** `GET /api/sessions/{id}` accepts `?limit=&before=` and reports `total`/`has_more`; with no parameters the response is unchanged. The UI fetches a 200-row tail on open, a 50-row page while polling, and prepends older pages on scroll-up. Measured on a 3,000-row session: **1.21 MB full → 17 KB per poll**.
+- **Oversized sessions trim themselves open**, once, when you first load them.
+- **A runaway tool loop is now bounded.** Tool rows are counted per human message across auto-continue, so a single turn can no longer mint fourteen thousand of them. `--max-tool-iters` alone did not stop this, because auto-continue restarts that budget.
+- **The info modal reports what a trim did.** `GET /api/sessions/{id}/info` gains a `trim` block, rendered as a **Transcript trim** section only when the session has been trimmed: transcript rows, rows the model actually receives, rows stubbed, rows kept verbatim, and a per-role table. Because a trim leaves the row count nearly unchanged, the sidebar's message count and the digest's "kept the last N" are both easy to misread — on a session trimmed at 300, 1,254 rows remain in the transcript while the model projects 274.
+
 ## What's new in v0.4.42
 
 Highlights since **[v0.4.41](https://github.com/rendicott/marble/releases/tag/v0.4.41)**. No schema change. `marble.db` stays at schema **v16**, the memory index at **v2**.
@@ -1143,7 +1160,7 @@ Notable ADRs:
 
 ## Releases
 
-GitHub Actions builds **precompiled** binaries on version tags (`v*`). Latest tagged: **[v0.4.42](https://github.com/rendicott/marble/releases/tag/v0.4.42)**.
+GitHub Actions builds **precompiled** binaries on version tags (`v*`). Latest tagged: **[v0.4.43](https://github.com/rendicott/marble/releases/tag/v0.4.43)**.
 
 Desktop peer binaries are published from the peer repo: **[marble-desktop-peer releases](https://github.com/rendicott/marble-desktop-peer/releases)** (latest **[v0.2.2](https://github.com/rendicott/marble-desktop-peer/releases/tag/v0.2.2)** — region capture).
 
