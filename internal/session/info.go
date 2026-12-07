@@ -3,6 +3,8 @@ package session
 import (
 	"fmt"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/rendicott/marble/internal/agentproc"
@@ -76,6 +78,29 @@ type InfoTTS struct {
 	LastArtifact  *InfoTTSArtifact `json:"last_artifact,omitempty"`
 }
 
+// RoleCount is one transcript role inside InfoTrim.
+type RoleCount struct {
+	Rows      int `json:"rows"`
+	Stubbed   int `json:"stubbed"`
+	ModelRows int `json:"model_rows"`
+}
+
+// InfoTrim is the trim block of GET …/info. Nil when this session was never trimmed.
+// Counts come from the live transcript. TrimmedAt and LastKeepLast are parsed from
+// the newest "[compacted history]" harness row; the digest stores a calendar day,
+// not a clock time, so TrimmedAt is that day (YYYY-MM-DD) or empty when the line
+// does not match.
+type InfoTrim struct {
+	TrimmedAt      string               `json:"trimmed_at,omitempty"`
+	StubbedRows    int                  `json:"stubbed_rows"`
+	TranscriptRows int                  `json:"transcript_rows"`
+	ModelRows      int                  `json:"model_rows"`
+	VerbatimRows   int                  `json:"verbatim_rows"`
+	LastKeepLast   int                  `json:"last_keep_last,omitempty"`
+	DigestPresent  bool                 `json:"digest_present"`
+	ByRole         map[string]RoleCount `json:"by_role"`
+}
+
 // InfoResponse is GET /api/sessions/{id}/info (ADR-0008).
 type InfoResponse struct {
 	Session        InfoSession          `json:"session"`
@@ -84,7 +109,8 @@ type InfoResponse struct {
 	AvailableTools []tools.CatalogEntry `json:"available_tools"`
 	RecentEvents   []db.EventSummary    `json:"recent_events"`
 	TTS            *InfoTTS             `json:"tts,omitempty"`
-	Source         string               `json:"source"` // db | memory | markdown
+	Trim           *InfoTrim            `json:"trim,omitempty"` // nil when this session was never trimmed
+	Source         string               `json:"source"`         // db | memory | markdown
 	Partial        bool                 `json:"partial"`
 }
 
@@ -107,7 +133,9 @@ func (r *Registry) Info(id string) (*InfoResponse, error) {
 	if s, ok := r.Get(id); ok {
 		live = s
 	} else if r.store != nil {
-		if s, err := r.EnsureLoaded(id); err == nil {
+		// Diagnostics must not cold-open trim. EnsureLoaded would stub an
+		// oversized transcript as a side effect of opening this modal.
+		if s, err := r.EnsureLoadedNoTrim(id); err == nil {
 			live = s
 		}
 	}
@@ -329,7 +357,105 @@ func (r *Registry) Info(id string) (*InfoResponse, error) {
 	if out.RecentEvents == nil {
 		out.RecentEvents = []db.EventSummary{}
 	}
+	// Trim stats need the live transcript. A session that stayed on disk is
+	// left nil here; this does not load anything beyond the read above.
+	if live != nil {
+		out.Trim = infoTrim(live)
+	}
 	return out, nil
+}
+
+// infoTrim counts what a trim did to the live transcript. Nil when nothing
+// was stubbed and there is no compacted-history harness row.
+func infoTrim(s *Session) *InfoTrim {
+	if s == nil {
+		return nil
+	}
+	msgs := s.UIMessages()
+	by := make(map[string]RoleCount, 8)
+	stubbed := 0
+	modelRows := 0
+	var newestDigest string
+	for _, m := range msgs {
+		rc := by[m.Role]
+		rc.Rows++
+		if m.ModelOmit == trimTag {
+			rc.Stubbed++
+			stubbed++
+		}
+		// Same predicate as the model projection (LoadFromDoc / rebuildHistory).
+		if projectsToHistory(m.Role) && !dropsFromHistory(m.ModelOmit, m.ModelStub) {
+			rc.ModelRows++
+			modelRows++
+		}
+		by[m.Role] = rc
+		if m.Role == "harness" && strings.Contains(m.Content, "[compacted history]") {
+			newestDigest = m.Content
+		}
+	}
+	digestPresent := newestDigest != ""
+	if stubbed == 0 && !digestPresent {
+		return nil
+	}
+	out := &InfoTrim{
+		StubbedRows:    stubbed,
+		TranscriptRows: len(msgs),
+		ModelRows:      modelRows,
+		VerbatimRows:   len(msgs) - stubbed,
+		DigestPresent:  digestPresent,
+		ByRole:         by,
+	}
+	if day, keep, ok := parseTrimDigest(newestDigest); ok {
+		out.TrimmedAt = day
+		out.LastKeepLast = keep
+	}
+	return out
+}
+
+// parseTrimDigest reads the newest trim digest. The settled wording is
+// "Trimmed N older tool rows on YYYY-MM-DD. Kept the last K messages verbatim."
+// A compact summary that is not that sentence returns ok=false.
+func parseTrimDigest(content string) (day string, keep int, ok bool) {
+	const lead = "Trimmed "
+	i := strings.Index(content, lead)
+	if i < 0 {
+		return "", 0, false
+	}
+	rest := content[i+len(lead):]
+	sp := strings.IndexByte(rest, ' ')
+	if sp <= 0 {
+		return "", 0, false
+	}
+	if _, err := strconv.Atoi(rest[:sp]); err != nil {
+		return "", 0, false
+	}
+	const on = "older tool rows on "
+	if !strings.HasPrefix(rest[sp+1:], on) {
+		return "", 0, false
+	}
+	datePart := rest[sp+1+len(on):]
+	if len(datePart) < len("2006-01-02") {
+		return "", 0, false
+	}
+	day = datePart[:len("2006-01-02")]
+	if _, err := time.Parse("2006-01-02", day); err != nil {
+		return "", 0, false
+	}
+	const kept = ". Kept the last "
+	k := strings.Index(datePart, kept)
+	if k < 0 {
+		return "", 0, false
+	}
+	num := datePart[k+len(kept):]
+	end := strings.IndexByte(num, ' ')
+	if end <= 0 {
+		return "", 0, false
+	}
+	n, err := strconv.Atoi(num[:end])
+	if err != nil || n < 0 || !strings.HasPrefix(num[end:], " messages verbatim.") {
+		return "", 0, false
+	}
+	return day, n, true
 }
 
 // SetAvailableTools attaches the process tool catalog (native + MCP).

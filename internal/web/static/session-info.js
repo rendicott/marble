@@ -157,6 +157,82 @@
       </div>`;
   }
 
+  function fmtTrimDay(ts) {
+    if (!ts) return "—";
+    if (/^\d{4}-\d{2}-\d{2}$/.test(String(ts))) return String(ts);
+    return fmtTime(ts);
+  }
+
+  // Shown only when the info payload includes trim. Re-rendered with the rest
+  // of the body on every poll, so a refresh cannot leave a stale section.
+  function trimSectionHtml(data, sessionId) {
+    const t = data && data.trim;
+    if (!t) return "";
+    const transcript = Number(t.transcript_rows) || 0;
+    const stubbed = Number(t.stubbed_rows) || 0;
+    const roles = t.by_role || {};
+    const preferred = ["user", "assistant", "tool", "thinking", "harness"];
+    const keys = Object.keys(roles).sort((a, b) => {
+      const ia = preferred.indexOf(a);
+      const ib = preferred.indexOf(b);
+      if (ia < 0 && ib < 0) return a < b ? -1 : a > b ? 1 : 0;
+      if (ia < 0) return 1;
+      if (ib < 0) return -1;
+      return ia - ib;
+    });
+    let table = "";
+    if (keys.length) {
+      const body = keys
+        .map((role) => {
+          const r = roles[role] || {};
+          return `<tr>
+            <td><code>${esc(role)}</code></td>
+            <td>${esc(String(r.rows ?? 0))}</td>
+            <td>${esc(String(r.stubbed ?? 0))}</td>
+            <td>${esc(String(r.model_rows ?? 0))}</td>
+          </tr>`;
+        })
+        .join("");
+      table = `<table class="si-trim-roles">
+        <thead><tr><th>Role</th><th>Rows</th><th>Stubbed</th><th>Model rows</th></tr></thead>
+        <tbody>${body}</tbody>
+      </table>`;
+    }
+    const notes = [];
+    if (!t.digest_present && stubbed > 0) {
+      notes.push("Stubbed rows are present, but there is no [compacted history] digest row.");
+    }
+    if (t.digest_present && stubbed === 0) {
+      notes.push("A [compacted history] digest row is present, but no rows are currently stubbed.");
+    }
+    const keep = Number(t.last_keep_last) || 0;
+    const keepNote = keep
+      ? `<div class="si-muted">/trim ${esc(String(keep))} protects the last ${esc(String(keep))} trailing rows from being stubbed; it does not delete or shrink the transcript.</div>`
+      : "";
+    return `<section class="si-sec">
+      <div class="si-sec-h">Transcript trim</div>
+      ${t.trimmed_at ? row("Trimmed", esc(fmtTrimDay(t.trimmed_at))) : ""}
+      ${row(
+        "Transcript rows",
+        esc(String(transcript)) +
+          ` <span class="si-muted">sidebar card count — rows in the transcript, not what the model reads</span>`
+      )}
+      ${row(
+        "Model sees",
+        esc(String(t.model_rows ?? 0)) +
+          ` <span class="si-muted">of ${esc(String(transcript))} transcript rows</span>`
+      )}
+      ${row(
+        "Stubbed",
+        esc(String(stubbed)) +
+          ` <span class="si-muted">one-liners; full text in backups/trim/${esc(sessionId)}/</span>`
+      )}
+      ${row("Kept verbatim", esc(String(t.verbatim_rows ?? 0)) + keepNote)}
+      ${notes.length ? `<div class="si-err">${notes.map(esc).join("<br>")}</div>` : ""}
+      ${table}
+    </section>`;
+  }
+
   function render(data) {
     lastData = data;
     const s = data.session || {};
@@ -282,6 +358,8 @@
       ttsHtml += `<div class="si-muted" style="margin-top:0.5rem">No TTS audio in this session yet.</div>`;
     }
 
+    const trimHtml = trimSectionHtml(data, s.id || "");
+
     const scrollTop = els.body.scrollTop;
     const titleFocused =
       document.activeElement && document.activeElement.id === "si-title-input";
@@ -321,6 +399,7 @@
         ${row("Messages", esc(String(s.message_count ?? 0)))}
         ${row("Source", esc((data.source || "?") + (data.partial ? " · partial" : "")))}
       </section>
+      ${trimHtml}
       <section class="si-sec">
         <div class="si-sec-h">TTS / narration</div>
         ${ttsHtml}

@@ -1,6 +1,9 @@
 package session
 
 import (
+	"bytes"
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -127,4 +130,193 @@ func TestInfoClosedFromDisk(t *testing.T) {
 	}
 	// touch UpdatedAt sanity
 	_ = time.Now()
+}
+
+func TestInfoTrimNilWhenNeverTrimmed(t *testing.T) {
+	root := t.TempDir()
+	store, err := memory.New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := NewRegistry(nil, store, nil, "/ws", "m")
+	s := reg.Create("plain")
+	s.mu.Lock()
+	s.appendUI(Message{ID: s.nextID("m"), Role: "user", Content: "hi", CreatedAt: time.Now()})
+	s.appendUI(Message{ID: s.nextID("m"), Role: "assistant", Content: "hello", CreatedAt: time.Now()})
+	s.appendUI(Message{ID: s.nextID("m"), Role: "thinking", Content: "private", CreatedAt: time.Now()})
+	s.mu.Unlock()
+
+	info, err := reg.Info(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Trim != nil {
+		t.Fatalf("trim %+v", info.Trim)
+	}
+	raw, err := json.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m["trim"]; ok {
+		t.Fatalf("json has trim key: %s", raw)
+	}
+}
+
+func TestInfoTrimCountsExcludeUIOnlyRows(t *testing.T) {
+	root := t.TempDir()
+	store, err := memory.New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := NewRegistry(nil, store, nil, "/ws", "m")
+	s := reg.Create("trimmed")
+	digest := "[compacted history]\nTrimmed 1 older tool rows on 2026-12-01. Kept the last 300 messages verbatim.\n- shell_execute × 1\n"
+	s.mu.Lock()
+	s.appendUI(Message{ID: s.nextID("m"), Role: "user", Content: "watch", CreatedAt: time.Now()})
+	s.appendUI(Message{ID: s.nextID("m"), Role: "assistant", Content: "looking", CreatedAt: time.Now()})
+	s.appendUI(Message{ID: s.nextID("t"), Role: "tool", ToolName: "shell_execute", Content: "full output still here", CreatedAt: time.Now()})
+	s.appendUI(Message{
+		ID: s.nextID("t"), Role: "tool", ToolName: "shell_execute",
+		Content: "[shell_execute exit=0 · trimmed 2026-12-01]", ModelOmit: "trim",
+		ModelStub: "[shell_execute exit=0 · trimmed 2026-12-01]", CreatedAt: time.Now(),
+	})
+	s.appendUI(Message{ID: s.nextID("m"), Role: "thinking", Content: "not for the model", CreatedAt: time.Now()})
+	s.appendUI(Message{ID: s.nextID("m"), Role: "harness", Content: digest, CreatedAt: time.Now()})
+	s.mu.Unlock()
+
+	info, err := reg.Info(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Trim == nil {
+		t.Fatal("expected trim block")
+	}
+	tr := info.Trim
+	if tr.StubbedRows != 1 {
+		t.Fatalf("stubbed %d", tr.StubbedRows)
+	}
+	if tr.TranscriptRows != 6 || tr.VerbatimRows != 5 {
+		t.Fatalf("rows transcript=%d verbatim=%d", tr.TranscriptRows, tr.VerbatimRows)
+	}
+	// Model rows are user+assistant+tool that the projection keeps.
+	// Thinking and harness are UI-only and must not count. The stubbed tool
+	// has ModelOmit "trim" and must not count either.
+	wantModel := 0
+	s.mu.Lock()
+	for _, m := range s.ui {
+		if (m.Role == "user" || m.Role == "assistant" || m.Role == "tool") && m.ModelOmit != "trim" {
+			wantModel++
+		}
+	}
+	s.mu.Unlock()
+	if tr.ModelRows != wantModel {
+		t.Fatalf("model rows %d want %d", tr.ModelRows, wantModel)
+	}
+	if tr.ModelRows != 3 {
+		t.Fatalf("model rows %d want 3 (user+assistant+verbatim tool)", tr.ModelRows)
+	}
+	if tr.ByRole["thinking"].Rows != 1 || tr.ByRole["thinking"].ModelRows != 0 || tr.ByRole["thinking"].Stubbed != 0 {
+		t.Fatalf("thinking %+v", tr.ByRole["thinking"])
+	}
+	if tr.ByRole["harness"].Rows != 1 || tr.ByRole["harness"].ModelRows != 0 {
+		t.Fatalf("harness %+v", tr.ByRole["harness"])
+	}
+	if tr.ByRole["tool"].Rows != 2 || tr.ByRole["tool"].Stubbed != 1 || tr.ByRole["tool"].ModelRows != 1 {
+		t.Fatalf("tool %+v", tr.ByRole["tool"])
+	}
+	if !tr.DigestPresent {
+		t.Fatal("expected digest")
+	}
+	if tr.TrimmedAt != "2026-12-01" || tr.LastKeepLast != 300 {
+		t.Fatalf("digest parse at=%q keep=%d", tr.TrimmedAt, tr.LastKeepLast)
+	}
+}
+
+func TestInfoTrimNilWhenNotLoaded(t *testing.T) {
+	reg := NewRegistry(nil, nil, nil, "/ws", "m")
+	id := "diskonly01"
+	reg.mu.Lock()
+	reg.diskIndex[id] = memory.SessionMeta{
+		ID: id, Title: "only on disk", Status: "closed", MessageCount: 12,
+	}
+	reg.mu.Unlock()
+
+	info, err := reg.Info(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Session.Loaded {
+		t.Fatal("expected not loaded")
+	}
+	if info.Trim != nil {
+		t.Fatalf("trim %+v", info.Trim)
+	}
+	if info.Session.Title != "only on disk" || info.Session.MessageCount != 12 {
+		t.Fatalf("session %+v", info.Session)
+	}
+}
+
+func TestInfoDoesNotColdTrim(t *testing.T) {
+	root := t.TempDir()
+	sqldb, err := db.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqldb.Close()
+	store, err := memory.New(filepath.Join(root, "mem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := NewRegistry(nil, store, sqldb, root, "m")
+	s := reg.Create("oversized")
+	s.mu.Lock()
+	for i := 0; i < trimMessageThreshold+50; i++ {
+		s.appendUI(Message{
+			ID: s.nextID("t"), Role: "tool", ToolName: "shell_execute",
+			Content: "shell_execute → body " + itoa(i), CreatedAt: time.Now(),
+		})
+	}
+	s.mu.Unlock()
+	if err := reg.PersistSession(s); err != nil {
+		t.Fatal(err)
+	}
+	path := store.SessionPath(s.ID)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := s.ID
+	reg.mu.Lock()
+	delete(reg.sessions, id)
+	reg.mu.Unlock()
+
+	info, err := reg.Info(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Trim != nil {
+		t.Fatalf("untrimmed session got trim block %+v", info.Trim)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatalf("Info rewrote session file (%d -> %d bytes)", len(before), len(after))
+	}
+	live, ok := reg.Get(id)
+	if !ok {
+		t.Fatal("expected session loaded by Info")
+	}
+	live.mu.Lock()
+	defer live.mu.Unlock()
+	for _, m := range live.ui {
+		if m.ModelOmit != "" || m.ModelStub != "" {
+			t.Fatalf("Info stubbed %s omit=%q", m.ID, m.ModelOmit)
+		}
+	}
 }
