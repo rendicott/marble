@@ -9,7 +9,7 @@ import (
 
 // Request is a normalized call from the Marble tool.
 type Request struct {
-	Format       string // grok | claude
+	Format       string // grok | claude | opencode | codex
 	Prompt       string
 	CWD          string // absolute path already jailed
 	OutputFormat string // plain | json

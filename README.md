@@ -4,6 +4,21 @@
 
 > **MVP status.** Marble is intentionally minimal. A process-wide CLI model is always available as fallback; additional models live in a **Settings catalog** (per-session + optional cron pin). Optional **Google OAuth** allowlist (shared full-admin sessions) and a **single writer** per memory directory. Expect sharp edges; design decisions live in [`adr/`](adr/).
 
+## What's new in v0.4.44
+
+Highlights since **[v0.4.43](https://github.com/rendicott/marble/releases/tag/v0.4.43)**. No schema change. `marble.db` stays at schema **v16**, the memory index at **v2**.
+
+### Codex as a subprocess agent (`format=codex`)
+
+`call_agent_process` learned a fourth driver: OpenAI's **Codex CLI** (`codex exec`), alongside grok, claude, and opencode. A session can now be locked to codex from the route picker, or a single turn routed to it.
+
+- **Headless by construction:** `--json` event stream, `approval_policy="never"`, and codex's own `workspace-write` sandbox — writes stay inside the call's cwd, and nothing can stall waiting on a TTY approval.
+- **Subscription billing:** under the default `env_mode="subscription"`, API-key and endpoint vars are withheld, so codex uses its own `codex login` (device-code) credentials — no Marble key is spent.
+- **Liveness from real state:** the JSONL `thread.started` id is matched against `~/.codex/sessions/YYYY/MM/DD/rollout-*<id>.jsonl` mtimes, so a poll reports whether the child is actually working, not just whether its process exists.
+- **Parser hardening:** final answers are taken from `phase:"final_answer"` items (commentary and partial `item.started` rows ignored), `turn.failed`/`error` events surface as the task error, and a transport `error` followed by `turn.completed` is treated as a successful retry.
+- **Operator-controlled safety:** `--sandbox`, `-c`, and cwd flags are no longer accepted from per-call `extra_args` — only from the preset's `default_args`, so a model can't escalate its own sandbox.
+- Presets seed for codex on a fresh install; on an existing install, Settings → Agents **Detect** or **+ Add preset** adds it.
+
 ## What's new in v0.4.43
 
 Highlights since **[v0.4.42](https://github.com/rendicott/marble/releases/tag/v0.4.42)**. No schema change. `marble.db` stays at schema **v16**, the memory index at **v2**.
@@ -321,7 +336,7 @@ A file pasted into chat was stored only under the Marble memory directory. The a
 
 Highlights since **[v0.4.19](https://github.com/rendicott/marble/releases/tag/v0.4.19)** (schema **v13**, additive: `sessions.agent_cwd`):
 
-### A project directory for grok, claude, and opencode
+### A project directory for grok, claude, opencode, and codex
 Picking an agent from the route menu used to start it in the harness workspace. When that workspace is a home directory, and the session is new, the agent has no transcript and no repo, and it can spend minutes returning nothing.
 
 - While an agent is selected, the composer shows **Project directory**, a path relative to the workspace (for example `projects/your-repo`).
@@ -339,7 +354,7 @@ Highlights since **[v0.4.18](https://github.com/rendicott/marble/releases/tag/v0
 Settings → Secrets were loaded into the harness only at startup, so a key added later never reached `shell_execute`. Agents then tried to source `$MEMORY/env` (blocked) and suggested pasting the key into chat or copying it into the repo.
 
 - **Live:** shells, background tasks, agent subprocesses and MCP servers get the current Settings → Secrets as environment variables each time they start. Adding or rotating a key needs no restart.
-- **Masked:** secret values in any tool result (and in routed grok / claude output) are replaced with `[secret:NAME]` before they reach the transcript or the model. Agents can write scripts that use `$FOO_TOKEN` freely.
+- **Masked:** secret values in any tool result (and in routed grok / claude / opencode / codex output) are replaced with `[secret:NAME]` before they reach the transcript or the model. Agents can write scripts that use `$FOO_TOKEN` freely.
 - **Guided:** the system prompt and tool descriptions say to use `"$NAME"`. Sourcing `$MEMORY/env` is still blocked, and the error now lists the available names (never values).
 
 ### Earlier — v0.4.18
@@ -371,7 +386,7 @@ When the agent schedules a continuation or starts a background task, the transcr
 
 - **Continuations:** `⏱ next step · in 4m 12s` (or `when <task> finishes`), then `✓ fired 16:20`, `⏳ due, session busy, retrying`, `⚠ dropped: …` or `✕ cancelled`.
 - **Background shell tasks:** `⚙ build <id> · running 2m 03s`, then the exit code and duration.
-- **Background agents (grok / claude):** `🤖 grok <id> · streaming_text 3m 15s`, flagged if a stuck hint fires.
+- **Background agents (grok / claude / opencode / codex):** `🤖 grok <id> · streaming_text 3m 15s`, flagged if a stuck hint fires.
 
 Click a chip to copy its id; hover for the full prompt or command. Chips survive a page reload. After a harness restart they say the item is no longer tracked, since continuations and tasks live in memory.
 
@@ -397,7 +412,7 @@ Older peers keep working; a region request to one returns an "upgrade marble-des
 
 Highlights since **[v0.4.14](https://github.com/rendicott/marble/releases/tag/v0.4.14)** (no schema change):
 
-### Quieter sessions locked to grok / claude
+### Quieter sessions locked to grok / claude / opencode / codex
 A session locked to an agent preset used to check on the subprocess every second for the whole run, writing a new `subprocess streaming_text` line each time. After a couple of minutes those lines pushed the useful steps (routing, context) out of the turn view, and every tick re-scanned the working directory and process tree.
 
 - The turn now waits for the subprocess to exit and shows the result the moment it does, with no polling.
@@ -549,7 +564,7 @@ Highlights since **[v0.4.4](https://github.com/rendicott/marble/releases/tag/v0.
 - Per-call → per-session → preset/global; tool `session_set_subprocess_context`
 
 ### Agent-process presets (ADR-0030) — schema v8
-- Settings → **Agents** catalog of grok/claude/opencode CLIs with host detection
+- Settings → **Agents** catalog of grok/claude/opencode/codex CLIs with host detection
 - Session **route** picker locks a session to a subprocess; right-click / long-press Send routes one turn
 - Tools: `agent_preset_list` / `agent_preset_get` / `session_set_agent_preset`
 
@@ -716,11 +731,11 @@ Highlights since **[v0.4.0](https://github.com/rendicott/marble/releases/tag/v0.
 - **Continuations** — one-shot delayed resume (`schedule_continuation`: delay and/or wait for BG task); harness **auto-continue** near hard iter caps
 - **Cron (ADR-0015)** — durable recurring schedules: `cron_list` / `cron_get` / `cron_create` / `cron_update` / `cron_delete` / `cron_run` (optional `model_id`)
 - **Turn sinks (ADR-0028)** — mirror finished turns to Orb / Slack / ntfy / Discord / webhook / stdout (`$MEMORY/sinks.json`). Settings → Sinks plus `manage_sinks` (list/create/update/delete/test; per-session `set_override`). Secrets by env-var **name** only.
-- **Agent presets (ADR-0030 / ADR-0031)** — Settings → Agents catalog of grok/claude/opencode CLIs with host detection; session **route** picker locks a session to a subprocess; right-click/long-press Send routes one turn. Subprocess **context** defaults to `full+memory` (opt out with `context=none`). Tools: `agent_preset_list` / `agent_preset_get` / `session_set_agent_preset` / `session_set_subprocess_context`.
+- **Agent presets (ADR-0030 / ADR-0031)** — Settings → Agents catalog of grok/claude/opencode/codex CLIs with host detection; session **route** picker locks a session to a subprocess; right-click/long-press Send routes one turn. Subprocess **context** defaults to `full+memory` (opt out with `context=none`). Tools: `agent_preset_list` / `agent_preset_get` / `session_set_agent_preset` / `session_set_subprocess_context`.
 - **Models (ADR-0018 / ADR-0033)** — `model_list` / `model_get` / **`model_add`** / **`model_update`** / `session_set_model` (catalog writes store env **names** only; agent can research base_url & limits via web tools). Rows carry **`kind`**: `chat` (default) or **`image`** for Images-API models called through **`generate_image`**. Settings → Models **Default** checkbox stores the catalog model new sessions start on (`settings.default_model_id`); an unavailable choice falls back to the harness launch model
 - **Computer use (ADR-0020)** — `computer_*` tools against a paired **[marble-peer](https://github.com/rendicott/marble-desktop-peer)** (browser CDP + desktop + confirm). Confirm cards in the session UI and a Tailscale-reachable `/confirm/{id}` page.
 - **Web** — `web_fetch` (HTTP(S) → markdown/JSON); prefer after MCP search when available; image URLs go through `attach_from_url`
-- **External agents (ADR-0014)** — `call_agent_process` (`format=grok|claude`) with optional `workdir`, high timeouts, `background` mode
+- **External agents (ADR-0014)** — `call_agent_process` (`format=grok|claude|opencode|codex`) with optional `workdir`, high timeouts, `background` mode
 - **Memory & skills** — `memory_*` under `$MEMORY/knowledge/`, `skill_*` from skill roots; prompt nudges memory when unsure
 - **Context** — `get_context_usage`, `session_compact`
 - **Attachments** — `message_attach` (workspace path → durable chip); **`attach_from_url`** (HTTP image URL → chip + `meta_json` provenance, ADR-0029); **`generate_image`** (prompt → workspace PNG/JPEG/WebP + chip, optional SVG trace, ADR-0033); `attach_file` (ephemeral workspace preview)
@@ -789,7 +804,7 @@ Anonymous requests for private or missing slugs both return **404** (no existenc
 - Go 1.22+ (module and release builds target Go 1.22)
 - A running **OpenAI-compatible** chat API (`/v1/chat/completions`, `/v1/models`) — local (no key) or hosted (API key via env)
 - Optional: Node/`npx` if you use stdio MCP servers (e.g. Tavily)
-- Optional: `grok` / `claude` CLIs on `PATH` for `call_agent_process`
+- Optional: `grok` / `claude` / `opencode` / `codex` CLIs on `PATH` for `call_agent_process`
 
 ### 2. Build
 
@@ -1000,7 +1015,7 @@ Tools show up as `mcp_<server>_<tool>`.
 
 ```bash
 cp adr/agent_process.json.example ~/.marble/agent_process.json
-# enable grok/claude drivers; ensure binaries on PATH
+# enable the desired drivers; ensure binaries on PATH
 ```
 
 ### 9. Optional remote computer use (marble-peer)
@@ -1160,7 +1175,7 @@ Notable ADRs:
 
 ## Releases
 
-GitHub Actions builds **precompiled** binaries on version tags (`v*`). Latest tagged: **[v0.4.43](https://github.com/rendicott/marble/releases/tag/v0.4.43)**.
+GitHub Actions builds **precompiled** binaries on version tags (`v*`). Latest tagged: **[v0.4.44](https://github.com/rendicott/marble/releases/tag/v0.4.44)**.
 
 Desktop peer binaries are published from the peer repo: **[marble-desktop-peer releases](https://github.com/rendicott/marble-desktop-peer/releases)** (latest **[v0.2.2](https://github.com/rendicott/marble-desktop-peer/releases/tag/v0.2.2)** — region capture).
 

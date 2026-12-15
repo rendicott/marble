@@ -32,7 +32,7 @@ type Config struct {
 	Context ContextConfig `json:"context"`
 	// EnvMode is the default environment policy for coding-agent subprocesses:
 	// "subscription" (default) withholds credential-shaped vars and endpoint overrides
-	// so claude/grok/opencode fall back to their own logged-in login; "inherit" passes
+	// so claude/grok/opencode/codex fall back to their own logged-in login; "inherit" passes
 	// the full harness env (Settings → Secrets included) so a child can bill an API key.
 	// A per-call call_agent_process env_mode overrides this. "" → subscription.
 	EnvMode string `json:"env_mode,omitempty"`
@@ -187,8 +187,8 @@ func DefaultConfig() Config {
 				AutoApprove:         &t,
 				SessionIDFlag:       "none",
 				StateGlobs: []string{
-					"$CODEX_HOME/sessions/*/*{session_id}.jsonl",
-					"~/.codex/sessions/*/*{session_id}.jsonl",
+					"$CODEX_HOME/sessions/*/*/*/rollout-*-{session_id}.jsonl",
+					"~/.codex/sessions/*/*/*/rollout-*-{session_id}.jsonl",
 				},
 			},
 		},

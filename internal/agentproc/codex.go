@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+
+	"github.com/google/uuid"
 )
 
 // codexDriver adapts OpenAI Codex CLI (`codex exec`) to the Marble subprocess
@@ -35,29 +37,53 @@ func (codexDriver) BuildArgv(req Request, cfg DriverConfig) ([]string, error) {
 	if of == "json" {
 		argv = append(argv, "--json")
 	}
-	// =-forms so dedupeFlagsLastWins pairs flag+value correctly (-c and
-	// --sandbox are distinct keys and must not collapse into each other).
 	if req.CWD != "" {
-		argv = append(argv, "-C="+req.CWD)
+		argv = append(argv, "-C", req.CWD)
 	}
-	if req.Model != "" {
-		argv = append(argv, "-m", req.Model)
-	}
-	// Headless: never block on approval prompts. Codex's own workspace-write
-	// sandbox stays on, so writes are confined to the cwd (plus /tmp) — the
-	// same trust posture as claude --dangerously-skip-permissions.
+	model, sandbox := req.Model, ""
 	if cfg.AutoApproveEnabled() {
-		argv = append(argv,
-			"-c=approval_policy=\"never\"",
-			"--sandbox=workspace-write",
-		)
+		argv = append(argv, "-c", `approval_policy="never"`)
+		sandbox = "workspace-write"
 	}
-	argv = append(argv, cfg.DefaultArgs...)
-	argv = append(argv, filterExtra(req.ExtraArgs, codexExtraAllow)...)
-	argv = dedupeFlagsLastWins(argv)
+
+	// Codex accepts repeated config and image arguments. Keep their order
+	// and values intact, resolving only singleton options across aliases.
+	args := append([]string(nil), cfg.DefaultArgs...)
+	args = append(args, filterExtra(req.ExtraArgs, codexExtraAllow)...)
+	for i := 0; i < len(args); i++ {
+		key, value, inline := strings.Cut(args[i], "=")
+		switch key {
+		case "-m", "--model", "-s", "--sandbox":
+			if !inline {
+				if i+1 == len(args) || strings.HasPrefix(args[i+1], "-") {
+					return nil, fmt.Errorf("codex: missing value for %s", key)
+				}
+				i++
+				value = args[i]
+			}
+			if key == "-m" || key == "--model" {
+				model = value
+			} else {
+				sandbox = value
+			}
+		default:
+			argv = append(argv, args[i])
+		}
+	}
+	if model != "" {
+		argv = append(argv, "--model="+model)
+	}
+	if sandbox != "" {
+		argv = append(argv, "--sandbox="+sandbox)
+	}
 	argv = withSessionID(argv, req, cfg)
-	argv = append(argv, req.Prompt)
-	return argv, nil
+	return append(argv, "--", req.Prompt), nil
+}
+
+// Only operator defaults may change the work root, sandbox or arbitrary config.
+var codexExtraAllow = map[string]bool{
+	"--model": true, "-m": true, "--image": true, "-i": true,
+	"--output-schema": true, "--oss": true, "--ephemeral": true,
 }
 
 func (codexDriver) Parse(stdout, stderr string, exitCode int) Result {
@@ -68,48 +94,72 @@ func (codexDriver) Parse(stdout, stderr string, exitCode int) Result {
 		StderrTail: tail(stderr, 2000),
 	}
 	s := strings.TrimSpace(stdout)
-	var final string
 	var lastErr string
-	for _, line := range strings.Split(s, "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "{") {
-			continue
-		}
+	var events, final bool
+	for line := range strings.SplitSeq(s, "\n") {
 		var obj map[string]interface{}
 		if json.Unmarshal([]byte(line), &obj) != nil {
 			continue
 		}
-		r.Raw = obj
-		switch obj["type"] {
+		switch firstString(obj, "type") {
+		case "thread.started", "item.started", "item.updated", "token_count":
+		case "turn.started":
+			r.Summary, lastErr, final = "", "", false
 		case "item.completed":
-			if item, ok := obj["item"].(map[string]interface{}); ok {
-				if item["type"] == "agent_message" {
-					if t, _ := item["text"].(string); strings.TrimSpace(t) != "" {
-						final = t
-					}
+			item, _ := obj["item"].(map[string]interface{})
+			if item["type"] == "agent_message" {
+				phase := firstString(item, "phase")
+				text := firstString(item, "text")
+				if text != "" && (phase == "final_answer" || (phase == "" && !final)) {
+					r.Summary, final = text, phase == "final_answer"
 				}
 			}
-		case "error":
-			if t := firstString(obj, "message", "error"); t != "" {
-				lastErr = t
+		case "error", "turn.failed":
+			nested, _ := obj["error"].(map[string]interface{})
+			msg := firstString(nested, "message")
+			if msg == "" {
+				msg = firstString(obj, "message", "error")
 			}
+			if msg != "" {
+				lastErr = msg
+			}
+			if obj["type"] == "turn.failed" {
+				r.OK = false
+				if lastErr == "" {
+					lastErr = "codex turn failed"
+				}
+			}
+		case "turn.completed":
+			// Transport errors can precede a successful retry.
+			if r.OK {
+				lastErr = ""
+			}
+		default:
+			continue
 		}
+		events = true
+		r.Raw = obj
 	}
-	if final != "" {
-		r.Summary = final
-		return r
+	if !events {
+		r.Summary = s
+	} else if lastErr != "" && (!r.OK || r.Summary == "") {
+		r.OK, r.Error = false, lastErr
 	}
-	if lastErr != "" && exitCode != 0 {
-		r.Error = lastErr
-	}
-	// Non-JSONL fallback (plain mode prints the answer plus a header block).
-	r.Summary = s
 	return r
 }
 
-var codexExtraAllow = map[string]bool{
-	"--sandbox": true, "-s": true, "--model": true, "-m": true,
-	"--config": true, "-c": true, "--image": true, "-i": true,
-	"--output-schema": true, "--oss": true, "--ephemeral": true,
-	"--dir": true, "-C": true, "--add-dir": true,
+// Codex allocates its own ID. Only interpolate canonical UUIDs into file globs.
+func codexThreadID(stdout string) string {
+	for line := range strings.SplitSeq(stdout, "\n") {
+		var event struct {
+			Type string `json:"type"`
+			ID   string `json:"thread_id"`
+		}
+		if json.Unmarshal([]byte(line), &event) == nil && event.Type == "thread.started" {
+			if id, err := uuid.Parse(event.ID); err == nil && id.String() == event.ID {
+				return event.ID
+			}
+		}
+	}
+	return ""
 }

@@ -45,7 +45,7 @@ type Task struct {
 	Result        *Result    `json:"result,omitempty"`
 	Error         string     `json:"error,omitempty"`
 	Command       []string   `json:"command,omitempty"`
-	// AgentSessionID is the session id pinned on the child CLI (ADR-0035), if its driver supports it.
+	// AgentSessionID is the session id pinned on or reported by the child CLI (ADR-0035), if its driver supports it.
 	AgentSessionID string `json:"agent_session_id,omitempty"`
 	// EnvMode records which env policy the child ran under (subscription | inherit), so a
 	// poll can show whether API keys were in play.
@@ -57,8 +57,8 @@ type Task struct {
 	done       chan struct{} // closed by finishTask
 	cmd        *exec.Cmd
 	cancel     context.CancelFunc
-	stdoutSnap *bytes.Buffer // live capture for write-signal heuristics
-	stderrSnap *bytes.Buffer
+	stdoutSnap *limitedBuf // live capture for write-signal heuristics
+	stderrSnap *limitedBuf
 }
 
 // Manager runs and tracks call_agent_process invocations (ADR-0014).
@@ -309,8 +309,8 @@ func (m *Manager) StartBackground(sessionID string, req Request) (*Task, error) 
 		done:           make(chan struct{}),
 		cmd:            cmd,
 		cancel:         cancel,
-		stdoutSnap:     &stdout,
-		stderrSnap:     &stderr,
+		stdoutSnap:     outW,
+		stderrSnap:     errW,
 	}
 
 	m.mu.Lock()
@@ -487,9 +487,19 @@ func (m *Manager) refreshProgress(t *Task) {
 	if t.stderrSnap != nil {
 		errS = t.stderrSnap.String()
 	}
+	if t.live != nil && t.cmd != nil && t.AgentSessionID == "" && strings.EqualFold(strings.TrimSpace(t.Format), "codex") {
+		if id := codexThreadID(outS); id != "" {
+			t.AgentSessionID = id
+			t.live.mu.Lock()
+			t.live.sessionID = id
+			t.live.globs = expandStateGlobs(m.cfg.Drivers["codex"].StateGlobs, id, envLookup(t.cmd.Env))
+			t.live.mu.Unlock()
+		}
+	}
+	snapshot := *t
 	m.mu.Unlock()
 	// mtime walk outside lock
-	prog := buildProgress(t, stuckAfter, outS, errS)
+	prog := buildProgress(&snapshot, stuckAfter, outS, errS)
 	m.mu.Lock()
 	t.Progress = &prog
 	m.mu.Unlock()
@@ -709,7 +719,7 @@ func (m *Manager) Done(id string) <-chan struct{} {
 
 // mergeEnv is the child env for coding-agent CLIs: harness env + live Settings → Secrets,
 // filtered by the env policy. subscription (the default) withholds every credential-shaped
-// name (config.IsAgentCredentialVar) so claude/grok/opencode use the operator's own
+// name (config.IsAgentCredentialVar) so claude/grok/opencode/codex use the operator's own
 // logged-in subscription instead of metered API keys; inherit passes the full env so a
 // child can bill an API key deliberately. Driver extras always apply verbatim.
 func mergeEnv(extra map[string]string, mode string) []string {
@@ -759,6 +769,7 @@ func jailJoin(root, rel string) (string, error) {
 }
 
 type limitedBuf struct {
+	mu   sync.Mutex
 	buf  *bytes.Buffer
 	max  int
 	n    int
@@ -767,6 +778,8 @@ type limitedBuf struct {
 
 func (w *limitedBuf) Write(p []byte) (int, error) {
 	w.seen.Add(int64(len(p)))
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.n >= w.max {
 		return len(p), nil
 	}
@@ -779,4 +792,10 @@ func (w *limitedBuf) Write(p []byte) (int, error) {
 	n, err := w.buf.Write(p)
 	w.n += n
 	return n, err
+}
+
+func (w *limitedBuf) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
 }

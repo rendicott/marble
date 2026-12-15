@@ -91,9 +91,9 @@
     sinks:
       "Turn sinks (ADR-0028): when a session goes idle, mirror the final assistant message to Orb/Slack/ntfy/Discord/webhook/stdout. Secrets are env-var names only.",
     agents:
-      "Subprocess presets (ADR-0030): named grok/claude/opencode invocations. Detected binaries can lock a session or route a single send.",
+      "Subprocess presets (ADR-0030): named grok/claude/opencode/codex invocations. Detected binaries can lock a session or route a single send.",
     subprocess_context:
-      "What Marble prepends to a grok/claude/opencode prompt. Resolution: this call → session_set_subprocess_context → this preset → this global default. Toggle sources (multi-select); shortcuts replace the whole set. Default is full+memory. Isolated (none) sends only the user prompt.",
+      "What Marble prepends to a grok/claude/opencode/codex prompt. Resolution: this call → session_set_subprocess_context → this preset → this global default. Toggle sources (multi-select); shortcuts replace the whole set. Default is full+memory. Isolated (none) sends only the user prompt.",
     subprocess_context_max:
       "Hard cap on the assembled context block (characters, not tokens). Default 16000. Oversized sources are truncated, then dropped in order: files → memory → full → compact.",
     ctx_full:
@@ -1404,7 +1404,7 @@
     try {
       const res = await api("/api/settings/agents");
       const presets = res.presets || [];
-      const drivers = res.drivers || ["grok", "claude", "opencode"];
+      const drivers = res.drivers || ["grok", "claude", "opencode", "codex"];
       const caps = res.caps || {};
       const rows = presets
         .map((p) => {

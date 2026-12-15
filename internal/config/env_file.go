@@ -449,7 +449,7 @@ func IsAgentSubscriptionVar(name string) bool {
 // coding-agent CLI, or overrides the endpoint its subscription login talks to.
 //
 // These names are withheld from agent subprocesses (call_agent_process and routed preset
-// turns): claude, grok and opencode run on the operator's own logged-in subscription. An
+// turns): claude, grok, opencode and codex run on the operator's own logged-in subscription. An
 // injected ANTHROPIC_API_KEY silently switches Claude Code to metered API billing — it
 // reports "Credit balance is too low" while the subscription sits unused. xAI's CLI reads
 // XAI_API_KEY while Marble exports the same secret as GROK_API_KEY, so the mismatch alone
