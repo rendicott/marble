@@ -570,7 +570,7 @@ func (m *Manager) KillAllRunning() int {
 func (m *Manager) prepare(req Request) (argv []string, cwd string, dcfg DriverConfig, err error) {
 	format := strings.ToLower(strings.TrimSpace(req.Format))
 	if format == "" {
-		return nil, "", dcfg, fmt.Errorf("format is required (grok|claude|opencode)")
+		return nil, "", dcfg, fmt.Errorf("format is required (grok|claude|opencode|codex)")
 	}
 	if strings.TrimSpace(req.Prompt) == "" {
 		return nil, "", dcfg, fmt.Errorf("prompt is required")

@@ -179,6 +179,18 @@ func DefaultConfig() Config {
 				DefaultArgs:         nil,
 				AutoApprove:         &t,
 			},
+			"codex": {
+				Enabled:             true,
+				Command:             "codex",
+				DefaultOutputFormat: "json",
+				DefaultArgs:         nil,
+				AutoApprove:         &t,
+				SessionIDFlag:       "none",
+				StateGlobs: []string{
+					"$CODEX_HOME/sessions/*/*{session_id}.jsonl",
+					"~/.codex/sessions/*/*{session_id}.jsonl",
+				},
+			},
 		},
 		DefaultTimeoutSec:   900,  // 15m
 		MaxTimeoutSec:       1800, // 30m

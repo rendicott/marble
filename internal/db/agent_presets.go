@@ -15,7 +15,7 @@ const MaxAgentPresets = 32
 var agentPresetIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
 // KnownAgentDrivers is the built-in driver set (ADR-0030 Q10).
-var KnownAgentDrivers = []string{"grok", "claude", "opencode"}
+var KnownAgentDrivers = []string{"grok", "claude", "opencode", "codex"}
 
 // AgentPresetRow is one operator-defined subprocess preset (ADR-0030).
 type AgentPresetRow struct {

@@ -58,6 +58,7 @@ var driverRegistry = map[string]func() Driver{
 	"grok":     func() Driver { return grokDriver{} },
 	"claude":   func() Driver { return claudeDriver{} },
 	"opencode": func() Driver { return opencodeDriver{} },
+	"codex":    func() Driver { return codexDriver{} },
 }
 
 // RegisterDriver adds or replaces a driver factory (tests / future adapters).
@@ -82,7 +83,7 @@ func driverFor(format string) (Driver, error) {
 	key := strings.ToLower(strings.TrimSpace(format))
 	fn, ok := driverRegistry[key]
 	if !ok || fn == nil {
-		return nil, fmt.Errorf("unknown format %q (supported: grok, claude, opencode)", format)
+		return nil, fmt.Errorf("unknown format %q (supported: grok, claude, opencode, codex)", format)
 	}
 	return fn(), nil
 }
