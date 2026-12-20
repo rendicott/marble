@@ -309,6 +309,8 @@ func (r *Registry) executeObserved(name, argsJSON string, tc *TurnContext) Obser
 		out, err = r.attachFile(argsJSON, tc)
 	case "message_attach":
 		out, err = r.messageAttach(argsJSON, tc)
+	case "view_image":
+		out, err = r.viewImage(argsJSON, tc)
 	case "attach_from_url":
 		out, err = r.attachFromURL(argsJSON, tc)
 	case "generate_image":

@@ -12,6 +12,8 @@ import (
 
 const workspacePathHeader = "[harness] These attachments are files in the workspace. Use file_read, shell, or other workspace tools to copy, hash, or archive them. Do not look in the Marble memory directory."
 
+const overflowSpillHeader = "[harness] These attachments exceeded the per-message size or count limit. They are on disk in the workspace and readable via tools (view_image for images; file_read or shell for other files)."
+
 const workspaceFailHeader = "[harness] These attachments were not copied into the workspace. There is no file to archive. Do not say the original was saved."
 
 // safeExtRe is a filename extension we will keep. Anything else is replaced
@@ -58,6 +60,113 @@ func (r *Runner) copyUserUploads(sessionID, messageID string, uis []UIAttachment
 		}
 	}
 	return note
+}
+
+// spillOverflowAttachments writes overflow user attachments under
+// <workspace>/.attachments/<session>/tmp/ and returns the harness note.
+// A failed write is reported in the note; the turn still proceeds.
+func (r *Runner) spillOverflowAttachments(sessionID string, files []chatFile) string {
+	if len(files) == 0 {
+		return ""
+	}
+	ws := ""
+	if r != nil {
+		ws = r.Cfg.Workspace
+	}
+	var okLines, badLines []string
+	componentsOK := safeAttachComponent(sessionID)
+	var wsReal string
+	var wsErr error
+	if componentsOK {
+		wsReal, wsErr = workspaceRoot(ws)
+	}
+	for _, f := range files {
+		name := oneLineName(f.Name)
+		if name == "" {
+			name = oneLineName(f.ID)
+		}
+		fail := func(err error) {
+			badLines = append(badLines, fmt.Sprintf("- %s (attachment_id=%s) was not copied: %s", name, oneLineName(f.ID), attachErrText(err)))
+		}
+		if !componentsOK {
+			fail(fmt.Errorf("invalid session or message id"))
+			continue
+		}
+		if wsErr != nil {
+			fail(wsErr)
+			continue
+		}
+		if f.Err != nil {
+			fail(f.Err)
+			continue
+		}
+		if len(f.Data) == 0 {
+			fail(fmt.Errorf("empty attachment"))
+			continue
+		}
+		id := oneLineName(f.ID)
+		if id == "" || strings.ContainsAny(id, `/\.`) {
+			fail(fmt.Errorf("invalid session or message id"))
+			continue
+		}
+		ext := attachmentFileExt(f.Name, f.MIME)
+		rel := fmt.Sprintf(".attachments/%s/tmp/%s%s", sessionID, id, ext)
+		if err := writeUnderWorkspaceOrExists(wsReal, rel, f.Data); err != nil {
+			fail(err)
+			continue
+		}
+		size := f.Size
+		if size <= 0 {
+			size = int64(len(f.Data))
+		}
+		okLines = append(okLines, formatWorkspacePathLine(rel, name, f.ID, size))
+	}
+	var b strings.Builder
+	if len(okLines) > 0 {
+		b.WriteString(overflowSpillHeader)
+		b.WriteByte('\n')
+		for _, ln := range okLines {
+			b.WriteString(ln)
+			b.WriteByte('\n')
+		}
+	}
+	if len(badLines) > 0 {
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(workspaceFailHeader)
+		b.WriteByte('\n')
+		for _, ln := range badLines {
+			b.WriteString(ln)
+			b.WriteByte('\n')
+		}
+	}
+	note := strings.TrimRight(b.String(), "\n")
+	if note == "" {
+		return overflowSpillHeader
+	}
+	return note
+}
+
+// writeUnderWorkspaceOrExists is writeUnderWorkspace, treating an existing
+// regular file as success so a pre-validate + send pair can spill twice.
+func writeUnderWorkspaceOrExists(root, rel string, data []byte) error {
+	err := writeUnderWorkspace(root, rel, data)
+	if err == nil {
+		return nil
+	}
+	if !strings.Contains(err.Error(), "attachment file already exists") {
+		return err
+	}
+	abs := filepath.Join(root, filepath.FromSlash(rel))
+	fi, statErr := os.Lstat(abs)
+	if statErr != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+		return err
+	}
+	return nil
 }
 
 func (r *Runner) readUploadBytes(sessionID, attID string) ([]byte, error) {

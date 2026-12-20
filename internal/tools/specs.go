@@ -572,6 +572,15 @@ func allSpecs() []model.ToolSpec {
 					"license":     map[string]interface{}{"type": "string", "description": "Claimed license text; not validated"},
 				},
 			}),
+		spec("view_image", "Read a workspace image and show its pixels to the model on the next call. Use this when an image is already on disk (user overflow spill, generate_image output, a downloaded file) and you need to see it. path is workspace-relative or absolute under the workspace. png/jpeg/webp/gif only; SVG is rejected. Optional detail is low|high|auto (default auto). Returns attachment_id; the harness injects the image. Prefer this over message_attach when you need to look at the image yourself.",
+			map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"path":   map[string]interface{}{"type": "string", "description": "Workspace-relative or absolute path under the workspace"},
+					"detail": map[string]interface{}{"type": "string", "description": "low|high|auto; default auto"},
+				},
+				"required": []string{"path"},
+			}),
 		spec("message_attach", "Attach an image or basic document to the chat transcript (durable chip the operator can download). Prefer this over attach_file when the user wants files in the chat. Images: png/jpeg/webp/gif. Docs: txt/md/csv/json/html/svg (SVG is a document, not an inline image). No audio/PDF. Prefer workspace path. For remote image URLs use attach_from_url instead of downloading then attaching. Not re-injected as a full tool result.",
 			map[string]interface{}{
 				"type": "object",

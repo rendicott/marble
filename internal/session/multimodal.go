@@ -108,6 +108,9 @@ func (r *Runner) readAttachment(sessionID, attID string) ([]byte, string, error)
 }
 
 // buildUserContent builds model Content from text + attachment ids (sentinel form).
+// Attachments that fit AttMaxPerMessage / AttMaxMessageBytes are inlined as today.
+// Overflow is written under the workspace and listed in a text part so the turn
+// can proceed; the model reads those files with tools (view_image for images).
 func (r *Runner) buildUserContent(sessionID, text string, attIDs []string) (model.Content, []UIAttachment, error) {
 	var parts []model.ContentPart
 	var uis []UIAttachment
@@ -116,9 +119,8 @@ func (r *Runner) buildUserContent(sessionID, text string, attIDs []string) (mode
 		parts = append(parts, model.ContentPart{Type: "text", Text: text})
 	}
 	var total int64
-	if len(attIDs) > db.AttMaxPerMessage {
-		return model.Content{}, nil, fmt.Errorf("too many attachments")
-	}
+	var included int
+	var overflow []chatFile
 	seen := map[string]bool{}
 	for _, id := range attIDs {
 		id = strings.TrimSpace(id)
@@ -130,10 +132,19 @@ func (r *Runner) buildUserContent(sessionID, text string, attIDs []string) (mode
 		if err != nil {
 			return model.Content{}, nil, err
 		}
-		total += row.ByteSize
-		if total > db.AttMaxMessageBytes {
-			return model.Content{}, nil, fmt.Errorf("message attachments exceed size limit")
+		overCount := included >= db.AttMaxPerMessage
+		overSize := total+row.ByteSize > db.AttMaxMessageBytes
+		if overCount || overSize {
+			overflow = append(overflow, chatFile{
+				ID: row.ID, Name: row.Name, MIME: row.MIME, Size: row.ByteSize, Data: data,
+			})
+			uis = append(uis, UIAttachment{
+				ID: row.ID, Name: row.Name, MIME: row.MIME, Kind: row.Kind, Size: row.ByteSize,
+			})
+			continue
 		}
+		total += row.ByteSize
+		included++
 		uis = append(uis, UIAttachment{
 			ID: row.ID, Name: row.Name, MIME: row.MIME, Kind: row.Kind, Size: row.ByteSize,
 		})
@@ -156,7 +167,9 @@ func (r *Runner) buildUserContent(sessionID, text string, attIDs []string) (mode
 				Text: fmt.Sprintf("[attachment %s (%s)]\n%s", row.Name, row.MIME, inject),
 			})
 		}
-		_ = data
+	}
+	if len(overflow) > 0 {
+		parts = append(parts, model.ContentPart{Type: "text", Text: r.spillOverflowAttachments(sessionID, overflow)})
 	}
 	if len(parts) == 0 {
 		return model.Content{}, nil, fmt.Errorf("content or attachment_ids required")
@@ -272,6 +285,7 @@ func toolResultContent(toolResult string) model.Content {
 	if len(ids) == 0 {
 		return model.ContentFromText(text)
 	}
+	detail := toolResultImageDetail(toolResult)
 	parts := []model.ContentPart{
 		{Type: "text", Text: text},
 	}
@@ -280,11 +294,26 @@ func toolResultContent(toolResult string) model.Content {
 			Type: "image_url",
 			ImageURL: &model.ImageURL{
 				URL:    marbleAttScheme + id,
-				Detail: "high", // screenshots need readable UI chrome / lock screens
+				Detail: detail, // screenshots need readable UI chrome / lock screens
 			},
 		})
 	}
 	return model.ContentFromParts(parts)
+}
+
+// toolResultImageDetail honors an optional "detail" field (view_image);
+// screenshots and other attaches keep the default "high".
+func toolResultImageDetail(toolResult string) string {
+	var obj map[string]interface{}
+	if json.Unmarshal([]byte(toolResult), &obj) == nil {
+		if s, ok := obj["detail"].(string); ok {
+			switch strings.ToLower(strings.TrimSpace(s)) {
+			case "low", "high", "auto":
+				return strings.ToLower(strings.TrimSpace(s))
+			}
+		}
+	}
+	return "high"
 }
 
 // annotateSentImages appends peerScreenshotNote to tool messages that still

@@ -570,10 +570,17 @@
   uploadBtn.className = "icon-btn";
   uploadBtn.title = "Upload files into this folder";
   uploadBtn.textContent = "Upload";
+  const folderBtn = document.createElement("button");
+  folderBtn.type = "button";
+  folderBtn.className = "icon-btn";
+  folderBtn.title = "Create a new folder in this directory";
+  folderBtn.textContent = "New Folder";
   if (els.topActions && els.refresh) {
     els.topActions.insertBefore(uploadInput, els.refresh);
     els.topActions.insertBefore(uploadBtn, uploadInput);
+    els.topActions.insertBefore(folderBtn, uploadBtn);
   }
+  folderBtn.addEventListener("click", () => newFolder().catch((e) => alert(e.message)));
   uploadBtn.addEventListener("click", () => uploadInput.click());
   uploadInput.addEventListener("change", () => {
     const files = uploadInput.files;

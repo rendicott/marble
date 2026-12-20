@@ -457,12 +457,6 @@ func (r *Registry) PostUserMessageWithAttachments(id, text string, actor *Actor,
 	if s.Status == "closed" {
 		return fmt.Errorf("session is closed")
 	}
-	// Pre-validate attachments so we can return a clear error (not busy).
-	if len(attachmentIDs) > 0 {
-		if _, _, err := r.runner.buildUserContent(s.ID, text, attachmentIDs); err != nil {
-			return err
-		}
-	}
 	return r.postUserMessageOpts(s, text, actor, attachmentIDs, TurnOpts{})
 }
 
@@ -474,11 +468,6 @@ func (r *Registry) PostUserMessageWithOpts(id, text string, actor *Actor, attach
 	}
 	if s.Status == "closed" {
 		return fmt.Errorf("session is closed")
-	}
-	if len(attachmentIDs) > 0 {
-		if _, _, err := r.runner.buildUserContent(s.ID, text, attachmentIDs); err != nil {
-			return err
-		}
 	}
 	return r.postUserMessageOpts(s, text, actor, attachmentIDs, opts)
 }

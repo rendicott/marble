@@ -78,8 +78,12 @@ func (r *Runner) postMessage(s *Session, text string, continuation bool, actor *
 	// Build multimodal content before taking busy lock validation for attachments
 	content, uis, err := r.buildUserContent(s.ID, text, attachmentIDs)
 	if err != nil && len(attachmentIDs) > 0 {
-		// attachment resolve errors — surface via false; caller maps
-		return false
+		// Never drop the typed text. Overflow is handled inside buildUserContent;
+		// remaining resolve errors fall back to plain text plus a harness note.
+		content = model.ContentFromText(text)
+		content = appendHarnessNote(content, "[harness] attachment processing failed: "+err.Error()+". The typed message was kept; attachments were not inlined.")
+		uis = nil
+		err = nil
 	}
 	if err != nil {
 		// no attachments path: empty text already handled
