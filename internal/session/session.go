@@ -198,7 +198,10 @@ type Session struct {
 	// In-memory only. A restart clears the runaway guard. Persisting it would
 	// add a field to the session markdown contract (LoadFromDoc / sessionrepair).
 	toolChain int
-	turn      turnControl // ADR-0010 live / last-turn progress
+	// lastTurnEndedAt is when the previous turn finalized. Zero means never.
+	// In-memory only, like toolChain: a reload starts fresh.
+	lastTurnEndedAt time.Time
+	turn            turnControl // ADR-0010 live / last-turn progress
 
 	lastPeerAction   string
 	lastPeerActionAt time.Time

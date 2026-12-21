@@ -92,10 +92,12 @@ func (r *Runner) postMessage(s *Session, text string, continuation bool, actor *
 	if !s.tryBeginTurn() {
 		return false
 	}
-	// A human message starts a new tool-row budget. Continuations do not:
-	// auto-continue would otherwise reset MaxToolIters and let a poll loop
-	// mint another full budget (session 0whrek7q5t).
-	if !continuation {
+	// A human message starts a new tool-row budget. Same-turn auto-continue
+	// does not: it would otherwise reset MaxToolIters and let a poll loop
+	// mint another full budget (session 0whrek7q5t). A continuation that
+	// fires after the session has been idle past toolChainIdleReset is a
+	// new turn (cron, scheduled continuation) and does reset.
+	if shouldResetToolChain(continuation, s.lastTurnEnded(), time.Now()) {
 		s.resetToolChain()
 	}
 	s.setTurnOpts(opts)

@@ -41,6 +41,15 @@ const (
 	compactedHistoryPrefix = "[compacted history]\n"
 )
 
+// toolChainIdleReset is how long a session must sit idle before a
+// machine-injected continuation (cron, scheduled continuation) starts a
+// fresh tool-row budget. Same-turn auto-continue fires seconds after the
+// previous turn ends and must keep the count (session 0whrek7q5t). Cron
+// and scheduled continuations that fire minutes-to-hours later are new
+// turns and should reset; otherwise a */15 cron session accumulates rows
+// until toolChainLimit and every later fire is killed before the model.
+const toolChainIdleReset = 10 * time.Minute
+
 // toolChainLimit is the max tool results since the last human message.
 // Auto-continue starts a fresh MaxToolIters budget; without this cap one
 // poll loop mints another 200 rows per continuation (session 0whrek7q5t).
@@ -64,6 +73,26 @@ func toolChainStopReason(chain, hard int) string {
 		"tool-row cap reached (%d tool results since your last message; the per-turn budget is %d and auto-continue would start it over). Stopping so a poll loop cannot append thousands of rows. Send a message to resume, or /trim this session.",
 		chain, hard,
 	)
+}
+
+// shouldResetToolChain reports whether this post should start a fresh
+// tool-row budget. Human messages always reset. Continuations reset only
+// after an idle gap past toolChainIdleReset, so a same-turn auto-continue
+// keeps the 0whrek7q5t cap while a later cron fire does not inherit it.
+func shouldResetToolChain(continuation bool, lastEnded, now time.Time) bool {
+	if !continuation {
+		return true
+	}
+	if lastEnded.IsZero() {
+		return true
+	}
+	return now.Sub(lastEnded) > toolChainIdleReset
+}
+
+func (s *Session) lastTurnEnded() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastTurnEndedAt
 }
 
 func (s *Session) resetToolChain() {

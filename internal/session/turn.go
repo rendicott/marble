@@ -294,6 +294,7 @@ func (s *Session) finalizeTurnProgress(phase, message string) {
 	}
 	s.turn.prog.Collapsed = true
 	s.turn.prog.TurnEndedAt = &now
+	s.lastTurnEndedAt = now
 	s.turn.prog.LastEventAt = now
 	s.turn.prog.CurrentTool = nil
 	s.turn.cancel = nil
