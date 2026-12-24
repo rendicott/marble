@@ -249,6 +249,8 @@ func (r *Registry) executeObserved(name, argsJSON string, tc *TurnContext) Obser
 		out, err = r.applyPatch(argsJSON, tc)
 	case "shell_execute":
 		out, summary, err = r.shellExecute(argsJSON, tc)
+	case "ssh_exec":
+		out, summary, err = r.sshExec(argsJSON, tc)
 	case "start_background_task":
 		out, err = r.startBG(argsJSON, tc)
 	case "kill_background_task":

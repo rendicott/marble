@@ -30,6 +30,8 @@ var KnownSettings = map[string]bool{
 	"shell_block_memory_paths":    true,
 	"shell_allow_patterns":        true,
 	"shell_deny_patterns":         true,
+	"ssh_exec_enabled":            true,
+	"ssh_exec_hosts":              true,
 	"tool_round_soft":             true,
 	"tool_round_hard":             true,
 }
@@ -51,6 +53,8 @@ func DefaultSettings() map[string]string {
 		"shell_block_memory_paths":    "true",
 		"shell_allow_patterns":        "[]",
 		"shell_deny_patterns":         string(deny),
+		"ssh_exec_enabled":            "true",
+		"ssh_exec_hosts":              "",
 		"tool_round_soft":             "65",
 		"tool_round_hard":             "80",
 	}
@@ -75,6 +79,8 @@ var ShellSectionKeys = []string{
 	"shell_block_memory_paths",
 	"shell_allow_patterns",
 	"shell_deny_patterns",
+	"ssh_exec_enabled",
+	"ssh_exec_hosts",
 }
 
 // ListSettings returns all known keys with current or default values.
@@ -276,7 +282,7 @@ func ValidateSetting(key, value string) error {
 		if err != nil || n < 1 || n > 500 {
 			return fmt.Errorf("%s must be integer 1–500", key)
 		}
-	case "shell_enabled", "shell_allow_sudo", "shell_cwd_strict", "shell_block_memory_paths":
+	case "shell_enabled", "shell_allow_sudo", "shell_cwd_strict", "shell_block_memory_paths", "ssh_exec_enabled":
 		s := strings.ToLower(v)
 		if s != "true" && s != "false" && s != "1" && s != "0" && s != "yes" && s != "no" {
 			return fmt.Errorf("%s must be boolean", key)
@@ -284,6 +290,10 @@ func ValidateSetting(key, value string) error {
 	case "shell_mode":
 		if v != "deny_list" && v != "allow_list" {
 			return fmt.Errorf("shell_mode must be deny_list or allow_list")
+		}
+	case "ssh_exec_hosts":
+		if len(v) > 16*1024 {
+			return fmt.Errorf("%s too large", key)
 		}
 	case "shell_allow_patterns", "shell_deny_patterns":
 		var pats []string

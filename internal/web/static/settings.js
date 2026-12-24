@@ -142,6 +142,10 @@
       "One Go/RE2-style regex per line, matched against the full command. Example: (?i)\\bsudo\\b — empty lines and # comments ignored.",
     shell_allow_patterns:
       "Used only in allow_list mode. One regex per line; command must match at least one. Example: ^git (status|diff|log)",
+    ssh_exec_enabled:
+      "Master switch for ssh_exec (remote commands over SSH). Independent of shell_enabled. true/false. Default true.",
+    ssh_exec_hosts:
+      "Optional host allowlist for ssh_exec. Comma or space separated. Empty = any host already reachable with this harness's SSH keys / ~/.ssh/config.",
 
     // agent
     max_tool_iters: "Hard stop tool rounds per user turn. CLI --max-tool-iters. Example: 80",
@@ -2361,6 +2365,8 @@
         ${boolField("shell_block_memory_paths", "Block access under --memory", val("shell_block_memory_paths"), editable, "shell_block_memory_paths")}
         ${textArea("shell_deny_patterns", "Deny patterns (one regex per line)", patternsToLines(val("shell_deny_patterns")), editable, "shell_deny_patterns")}
         ${textArea("shell_allow_patterns", "Allow patterns (allow_list mode)", patternsToLines(val("shell_allow_patterns")), editable, "shell_allow_patterns")}
+        ${boolField("ssh_exec_enabled", "SSH exec enabled", val("ssh_exec_enabled"), editable, "ssh_exec_enabled")}
+        ${textArea("ssh_exec_hosts", "SSH exec host allowlist (empty = any)", val("ssh_exec_hosts"), editable, "ssh_exec_hosts")}
       `;
       bindFields(editable);
     } else if (section === "agent") {
@@ -2855,7 +2861,7 @@
   }
 
   function shellKeysChanged(updates) {
-    return Object.keys(updates).some((k) => k.startsWith("shell_"));
+    return Object.keys(updates).some((k) => k.startsWith("shell_") || k.startsWith("ssh_"));
   }
 
   async function renderPromptSection() {

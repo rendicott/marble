@@ -390,6 +390,8 @@ func seedSettingsTx(e execer, now string) error {
 		"shell_cwd_strict":          "true",
 		"shell_block_memory_paths":  "true",
 		"shell_allow_patterns":      "[]",
+		"ssh_exec_enabled":          "true",
+		"ssh_exec_hosts":            "",
 		// shell_deny_patterns seeded lazily via DefaultSettings when empty
 		// tool loop soft defaults (informational / future UI)
 		"tool_round_soft": "65",

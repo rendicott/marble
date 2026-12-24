@@ -95,7 +95,20 @@ func allSpecs() []model.ToolSpec {
 				},
 				"required": []string{"edits"},
 			}),
-		spec("shell_execute", "Run a shell command on THIS HARNESS HOST, in the workspace (policy-enforced). Does NOT run on any bound computer_* peer — a peer path like C:\\Users\\... means nothing here. For a command on the bound peer machine, use computer_exec. Default timeout 60s, max 300s (use start_background_task for longer jobs). Settings → Secrets are in the environment as $NAME; values are masked in output.",
+		spec("ssh_exec", "Run a command on a remote host over SSH (remote server admin). Uses hosts already configured in ~/.ssh/config or keys. Args: host (required), command (required), user, port (default 22), timeout_sec, cwd (remote directory). Invokes ssh as argv — the remote command is not a local shell string, so reboot/shutdown/su on the remote host are allowed. Optional ssh_exec_hosts allowlist (empty = any). Returns JSON with stdout, stderr, exit_code. Prefer this over shell_execute ssh host '…'.",
+			map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"host":        map[string]interface{}{"type": "string", "description": "Remote host name or IPv4 (^[A-Za-z0-9._-]+$); not a flag"},
+					"command":     map[string]interface{}{"type": "string", "description": "Remote command; passed as one ssh argv element"},
+					"user":        map[string]interface{}{"type": "string", "description": "Optional remote user (USER@HOST)"},
+					"port":        map[string]interface{}{"type": "integer", "description": "SSH port (default 22)"},
+					"timeout_sec": map[string]interface{}{"type": "integer"},
+					"cwd":         map[string]interface{}{"type": "string", "description": "Optional remote working directory"},
+				},
+				"required": []string{"host", "command"},
+			}),
+		spec("shell_execute", "Run a shell command on THIS HARNESS HOST, in the workspace (policy-enforced). Does NOT run on any bound computer_* peer — a peer path like C:\\Users\\... means nothing here. For a command on the bound peer machine, use computer_exec. For a command on a remote SSH host, use ssh_exec. Default timeout 60s, max 300s (use start_background_task for longer jobs). Settings → Secrets are in the environment as $NAME; values are masked in output.",
 			map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{

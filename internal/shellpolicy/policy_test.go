@@ -19,6 +19,84 @@ func TestDenyCatastrophicButAllowNormalRm(t *testing.T) {
 	if err := p.Check("sudo ls", "."); err == nil {
 		t.Fatal("expected deny for sudo")
 	}
+	if err := p.Check("mkfs.ext4 /dev/sda1", "."); err == nil {
+		t.Fatal("expected deny for mkfs")
+	}
+}
+
+func TestDefaultDenyAllowsRemoteAdminAndPower(t *testing.T) {
+	p := New("/tmp/ws", "/tmp/mem", false, 60*time.Second, 300*time.Second)
+	allowed := []string{
+		"reboot",
+		"shutdown -h now",
+		"poweroff",
+		"halt",
+		"su - root",
+		"systemctl reboot",
+		"systemctl poweroff",
+		"init 0",
+		"init 6",
+		"ssh host reboot",
+	}
+	for _, c := range allowed {
+		if err := p.Check(c, "."); err != nil {
+			t.Errorf("default deny should allow %q: %v", c, err)
+		}
+	}
+	blocked := []string{"rm -rf /", "mkfs /dev/sda", "dd if=/dev/zero of=/dev/sda", "sudo ls"}
+	for _, c := range blocked {
+		if err := p.Check(c, "."); err == nil {
+			t.Errorf("expected deny for %q", c)
+		}
+	}
+}
+
+func TestSSHExecSettingsReload(t *testing.T) {
+	p := New("/tmp/ws", "/tmp/mem", false, 60*time.Second, 300*time.Second)
+	if !p.SSHExecOn() {
+		t.Fatal("ssh_exec should default enabled")
+	}
+	if !p.SSHHostAllowed("any.host") {
+		t.Fatal("empty allowlist should permit any host")
+	}
+	src := mapSettings{
+		"ssh_exec_enabled": "false",
+		"ssh_exec_hosts":   "alpha, Beta",
+	}
+	p.BindSettings(src)
+	if p.SSHExecOn() {
+		t.Fatal("expected ssh_exec disabled after reload")
+	}
+	if p.SSHHostAllowed("gamma") {
+		t.Fatal("gamma should be off the allowlist")
+	}
+	if !p.SSHHostAllowed("ALPHA") || !p.SSHHostAllowed("beta") {
+		t.Fatal("allowlist should match hosts case-insensitively")
+	}
+}
+
+type mapSettings map[string]string
+
+func (m mapSettings) SettingString(key, def string) string {
+	if v, ok := m[key]; ok {
+		return v
+	}
+	return def
+}
+func (m mapSettings) SettingInt(key string, def int) int { return def }
+func (m mapSettings) SettingBool(key string, def bool) bool {
+	s := strings.ToLower(strings.TrimSpace(m.SettingString(key, "")))
+	if s == "" {
+		return def
+	}
+	switch s {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return def
+	}
 }
 
 func TestDisableCLI(t *testing.T) {

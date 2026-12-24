@@ -23,25 +23,32 @@ type SettingsSource interface {
 
 // Policy enforces configurable shell allow/deny rules (ADR-0005).
 type Policy struct {
-	mu           sync.RWMutex
-	Enabled      bool
-	Mode         string // deny_list | allow_list
-	Deny         []*regexp.Regexp
-	Allow        []*regexp.Regexp
-	AllowSudo    bool
-	DefaultTO    time.Duration
-	MaxTO        time.Duration
-	MaxOutput    int
-	CwdStrict    bool
-	BlockMemory  bool
-	MemoryRoot   string // absolute --memory path
-	Workspace    string
-	DisableCLI   bool
+	mu          sync.RWMutex
+	Enabled     bool
+	Mode        string // deny_list | allow_list
+	Deny        []*regexp.Regexp
+	Allow       []*regexp.Regexp
+	AllowSudo   bool
+	DefaultTO   time.Duration
+	MaxTO       time.Duration
+	MaxOutput   int
+	CwdStrict   bool
+	BlockMemory bool
+	MemoryRoot  string // absolute --memory path
+	Workspace   string
+	DisableCLI  bool
+	// SSHExecEnabled is the ssh_exec tool switch (default true). Independent of
+	// shell_enabled: remote admin is not local shell risk.
+	SSHExecEnabled bool
+	// SSHExecHosts is an optional host allowlist. Empty means any host.
+	SSHExecHosts []string
 	src          SettingsSource
 }
 
-// DefaultDenyPatterns are seed deny regexes (catastrophic + privilege + power).
+// DefaultDenyPatterns are seed deny regexes (catastrophic local disk + privilege).
 // Normal workspace file deletion (e.g. rm file) is intentionally NOT blocked.
+// Power-management and remote-admin commands (reboot, shutdown, su, …) are
+// operator-authorized; catastrophic local-disk patterns remain.
 var DefaultDenyPatterns = []string{
 	`(?i)\brm\s+(-[a-zA-Z]*f[a-zA-Z]*\s+)?/\s*$`,
 	`(?i)\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+/`,
@@ -49,26 +56,23 @@ var DefaultDenyPatterns = []string{
 	`(?i)\bmkfs(\.\w+)?\b`,
 	`(?i)\bdd\b.*\bof=/dev/`,
 	`(?i)\b(sudo|pkexec|doas)\b`,
-	`(?i)(^|[;&|` + "`" + `])\s*su\b`,
-	`(?i)\b(shutdown|reboot|poweroff|halt)\b`,
-	`(?i)\bsystemctl\s+(poweroff|reboot|halt)\b`,
-	`(?i)\binit\s+[06]\b`,
 }
 
 // New builds a policy from CLI-ish defaults; call Reload to pull DB settings.
 func New(workspace, memoryRoot string, disableCLI bool, defaultTO, maxTO time.Duration) *Policy {
 	p := &Policy{
-		Enabled:     !disableCLI,
-		Mode:        "deny_list",
-		AllowSudo:   false,
-		DefaultTO:   defaultTO,
-		MaxTO:       maxTO,
-		MaxOutput:   512 * 1024,
-		CwdStrict:   true,
-		BlockMemory: true,
-		MemoryRoot:  memoryRoot,
-		Workspace:   workspace,
-		DisableCLI:  disableCLI,
+		Enabled:        !disableCLI,
+		Mode:           "deny_list",
+		AllowSudo:      false,
+		DefaultTO:      defaultTO,
+		MaxTO:          maxTO,
+		MaxOutput:      512 * 1024,
+		CwdStrict:      true,
+		BlockMemory:    true,
+		MemoryRoot:     memoryRoot,
+		Workspace:      workspace,
+		DisableCLI:     disableCLI,
+		SSHExecEnabled: true,
 	}
 	_ = p.setDenyPatterns(DefaultDenyPatterns)
 	return p
@@ -107,6 +111,8 @@ func (p *Policy) Reload() {
 	p.MaxOutput = p.src.SettingInt("shell_max_output_bytes", p.MaxOutput)
 	p.CwdStrict = p.src.SettingBool("shell_cwd_strict", true)
 	p.BlockMemory = p.src.SettingBool("shell_block_memory_paths", true)
+	p.SSHExecEnabled = p.src.SettingBool("ssh_exec_enabled", true)
+	p.SSHExecHosts = parseSSHExecHosts(p.src.SettingString("ssh_exec_hosts", ""))
 
 	denyJSON := p.src.SettingString("shell_deny_patterns", "")
 	if denyJSON != "" {
@@ -135,6 +141,87 @@ func (p *Policy) setDenyPatterns(pats []string) error {
 			return err
 		}
 		p.Deny = append(p.Deny, re)
+	}
+	return nil
+}
+
+// parseSSHExecHosts splits a comma/whitespace allowlist. Empty input means any host.
+func parseSSHExecHosts(s string) []string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	fields := strings.FieldsFunc(s, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\n'
+	})
+	var out []string
+	seen := map[string]bool{}
+	for _, f := range fields {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		key := strings.ToLower(f)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, f)
+	}
+	return out
+}
+
+// SSHExecOn reports whether the ssh_exec tool is enabled.
+func (p *Policy) SSHExecOn() bool {
+	if p == nil {
+		return true
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.SSHExecEnabled
+}
+
+// SSHHostAllowed reports whether host is permitted by ssh_exec_hosts.
+// An empty allowlist permits any host.
+func (p *Policy) SSHHostAllowed(host string) bool {
+	if p == nil {
+		return true
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if len(p.SSHExecHosts) == 0 {
+		return true
+	}
+	want := strings.ToLower(strings.TrimSpace(host))
+	for _, h := range p.SSHExecHosts {
+		if strings.ToLower(h) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchDeny reports whether command matches a deny regex.
+// Unlike Check, it does not enforce shell_enabled, allow_list, or memory-path
+// rules — callers that only need the local-binary deny scan use this.
+func (p *Policy) MatchDeny(command string) error {
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	cmd := strings.TrimSpace(command)
+	if cmd == "" {
+		return nil
+	}
+	for _, re := range p.Deny {
+		if re.MatchString(cmd) {
+			if p.AllowSudo && regexp.MustCompile(`(?i)\bsudo\b`).MatchString(cmd) &&
+				strings.Contains(re.String(), "sudo") {
+				continue
+			}
+			return fmt.Errorf("command blocked by shell deny policy (not retryable: it matches a deny rule; use a different approach or ask the operator)")
+		}
 	}
 	return nil
 }

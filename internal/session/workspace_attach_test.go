@@ -210,6 +210,15 @@ func TestSystemPromptNamesWorkspaceAttachment(t *testing.T) {
 	}
 }
 
+func TestSystemPromptNamesSSHExec(t *testing.T) {
+	p := SystemPrompt()
+	for _, want := range []string{"ssh_exec", "ssh_exec_hosts", "~/.ssh/config"} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("system prompt missing ssh_exec blurb %q", want)
+		}
+	}
+}
+
 func TestSystemPromptNamesDelegationDefault(t *testing.T) {
 	p := SystemPrompt()
 	for _, want := range []string{
