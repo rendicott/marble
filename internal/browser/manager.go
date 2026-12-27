@@ -190,7 +190,10 @@ func (m *Manager) launch(ctx context.Context, binary string, args []string) (Pro
 	if m.Launch != nil {
 		return m.Launch(ctx, binary, args)
 	}
-	cmd := exec.CommandContext(ctx, binary, args...)
+	// Chrome must outlive the tool-call context: exec.CommandContext would
+	// SIGKILL it the moment the caller's cancel() runs (ADR-0044: the profile
+	// process persists across turns; we kill it explicitly on Shutdown/force).
+	cmd := exec.Command(binary, args...)
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	if err := cmd.Start(); err != nil {
