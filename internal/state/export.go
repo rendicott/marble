@@ -21,7 +21,7 @@ var bundleDirs = []string{
 }
 
 var bundleRootFiles = []string{
-	"soul.md", "mcp.json", "tts.json", "sinks.json", "agent_process.json",
+	"soul.md", "mcp.json", "tts.json", "sinks.json", "browser.json", "agent_process.json",
 }
 
 // ExportRequest is a state export. An empty OutDir prints stats and writes nothing.

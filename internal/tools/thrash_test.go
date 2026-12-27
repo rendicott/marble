@@ -105,6 +105,67 @@ func TestComputerFailStreakEscalate(t *testing.T) {
 	}
 }
 
+func TestLocalBrowserFailStreakEscalate(t *testing.T) {
+	r := &Registry{Thrash: DefaultThrashPolicy(), ThrashSet: true}
+	tc := &TurnContext{ReadPaths: map[string]bool{}}
+	for i := 0; i < 3; i++ {
+		args := `{"action":"click_text","text":"foo` + string(rune('a'+i)) + `"}`
+		r.postflightThrash("browser_act", args, "error: not_found", tc)
+	}
+	if tc.Thrash == nil || !tc.Thrash.EscalateLock {
+		t.Fatal("expected escalate lock after 3 local browser failures")
+	}
+}
+
+func TestEscalateLockBlocksLocalBrowserClick(t *testing.T) {
+	r := &Registry{Thrash: DefaultThrashPolicy(), ThrashSet: true}
+	tc := &TurnContext{ReadPaths: map[string]bool{}, Thrash: &ThrashState{EscalateLock: true}}
+	err := r.preflightThrash("browser_act", `{"action":"click_button","text":"Save"}`, tc)
+	if err == nil || !strings.Contains(err.Error(), "escalate lock") {
+		t.Fatalf("expected escalate lock: %v", err)
+	}
+	if err := r.preflightThrash("browser_snapshot", `{}`, tc); err != nil {
+		t.Fatalf("snapshot should be allowed: %v", err)
+	}
+}
+
+func TestLocalBrowserEvalMutateCap(t *testing.T) {
+	r := &Registry{Thrash: ThrashPolicy{EvalMutateMax: 2, StuckEscalateK: 3}, ThrashSet: true}
+	tc := &TurnContext{ReadPaths: map[string]bool{}}
+	args := `{"action":"eval","text":"document.querySelector('x').click()"}`
+	for i := 0; i < 2; i++ {
+		if err := r.preflightThrash("browser_act", args, tc); err != nil {
+			t.Fatalf("iter %d: %v", i, err)
+		}
+		r.postflightThrash("browser_act", args, "ok", tc)
+	}
+	if err := r.preflightThrash("browser_act", args, tc); err == nil || !strings.Contains(err.Error(), "eval-mutate") {
+		t.Fatalf("expected eval-mutate cap, got %v", err)
+	}
+}
+
+func TestLocalBrowserWaitStreak(t *testing.T) {
+	r := &Registry{Thrash: DefaultThrashPolicy(), ThrashSet: true}
+	tc := &TurnContext{ReadPaths: map[string]bool{}, Thrash: &ThrashState{WaitStreak: 5}}
+	err := r.preflightThrash("browser_act", `{"action":"wait","text":"Inbox"}`, tc)
+	if err == nil || !strings.Contains(err.Error(), "wait budget") {
+		t.Fatalf("expected wait budget, got %v", err)
+	}
+}
+
+func TestLocalBrowserBotWallFail(t *testing.T) {
+	if !isComputerFailResult(`{"ok":false,"bot_wall":true}`) {
+		t.Fatal("bot_wall should count as fail")
+	}
+	if !isComputerTool("browser_act") || !isComputerTool("browser_ensure") {
+		t.Fatal("browser_* should be the computer escalate family")
+	}
+	fp := ToolFingerprint("browser_act", `{"action":"click_button","text":"Save"}`)
+	if !strings.Contains(fp, "click_button") {
+		t.Fatalf("fingerprint %s", fp)
+	}
+}
+
 func TestIsEvalMutate(t *testing.T) {
 	if !isEvalMutate(`document.querySelector('x').click()`) {
 		t.Fatal("click should be mutate")

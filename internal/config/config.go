@@ -72,6 +72,9 @@ type Config struct {
 	TTSDisable bool   // --tts-disable force off
 	// SinksConfig is --sinks-config path (empty → $MEMORY/sinks.json). ADR-0028.
 	SinksConfig string
+	// Browser (ADR-0044)
+	BrowserConfig  string // --browser-config path (empty → $MEMORY/browser.json)
+	BrowserDisable bool   // --browser-disable force off
 	// APIKeyEnv is the raw --api-key-env flag (comma-separated env var names). ADR-0016.
 	APIKeyEnv string
 	// APIKey is the resolved secret at launch (never log). Empty → no model Authorization.
@@ -156,6 +159,8 @@ func ParseFlags(args []string) (Config, error) {
 	fs.StringVar(&cfg.TTSConfig, "tts-config", "", "Path to tts.json (default: $MEMORY/tts.json); ADR-0027")
 	fs.BoolVar(&cfg.TTSDisable, "tts-disable", false, "Disable server-side TTS entirely (ADR-0027)")
 	fs.StringVar(&cfg.SinksConfig, "sinks-config", "", "Path to sinks.json (default: $MEMORY/sinks.json); ADR-0028")
+	fs.StringVar(&cfg.BrowserConfig, "browser-config", "", "Path to browser.json (default: $MEMORY/browser.json); ADR-0044")
+	fs.BoolVar(&cfg.BrowserDisable, "browser-disable", false, "Disable local browser tools entirely (ADR-0044)")
 
 	// ADR-0017 Google OAuth
 	fs.StringVar(&cfg.OAuthClientID, "oauth-client-id", "", "Google OAuth client ID (enables google auth mode when fully configured)")

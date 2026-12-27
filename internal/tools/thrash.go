@@ -161,13 +161,13 @@ func normalizeArgsForFingerprint(name, argsJSON string) string {
 			t, _ := m["text"].(string)
 			return "type|" + thrashTrunc(t, 80)
 		}
-	case "computer_browser_act":
+	case "computer_browser_act", "browser_act":
 		act, _ := m["action"].(string)
 		act = strings.ToLower(strings.TrimSpace(act))
 		target, _ := m["target"].(string)
 		text, _ := m["text"].(string)
 		return fmt.Sprintf("%s|%s|%s|%v|%v", act, thrashTrunc(target, 80), thrashTrunc(text, 80), m["x"], m["y"])
-	case "computer_browser_open":
+	case "computer_browser_open", "browser_open":
 		u, _ := m["url"].(string)
 		return "open|" + strings.TrimSpace(u)
 	case "computer_screenshot":
@@ -176,7 +176,7 @@ func normalizeArgsForFingerprint(name, argsJSON string) string {
 			return fmt.Sprintf("region|%v|%v", reg, m["space"])
 		}
 		return name
-	case "computer_browser_snapshot", "computer_browser_tabs":
+	case "computer_browser_snapshot", "computer_browser_tabs", "browser_snapshot", "browser_tabs":
 		return name
 	case "memory_search":
 		// Semantic identity: sorted content terms, scope, sorted tags.
@@ -271,9 +271,9 @@ func isPollExempt(name, argsJSON string) bool {
 	}
 }
 
-// isComputerTool reports computer_* family (escalate is computer-centric).
+// isComputerTool reports computer_* and local browser_* (ADR-0044: same escalate family).
 func isComputerTool(name string) bool {
-	return strings.HasPrefix(name, "computer_")
+	return strings.HasPrefix(name, "computer_") || strings.HasPrefix(name, "browser_")
 }
 
 // isComputerClickClass is hard-blocked while EscalateLock (KD5). Covers both
@@ -289,7 +289,7 @@ func isComputerClickClass(name, argsJSON string) bool {
 		_ = json.Unmarshal([]byte(argsJSON), &a)
 		act := strings.ToLower(strings.TrimSpace(a.Action))
 		return act == "click" || act == "type"
-	case "computer_browser_act":
+	case "computer_browser_act", "browser_act":
 		var a struct {
 			Action string `json:"action"`
 			Text   string `json:"text"`
@@ -329,7 +329,7 @@ func (r *Registry) preflightThrash(name, argsJSON string, tc *TurnContext) error
 		}
 		_ = json.Unmarshal([]byte(argsJSON), &a)
 		if IsPureSleepCommand(a.Command) {
-			return fmt.Errorf("sleep-only shell is blocked (ADR-0022). Use computer_browser_act action=wait (text=…, target=…, x=timeout_ms) or poll a real condition. Escape: --block-sleep-shell=false")
+			return fmt.Errorf("sleep-only shell is blocked (ADR-0022). Use browser_act or computer_browser_act action=wait (text=…, target=…, x=timeout_ms) or poll a real condition. Escape: --block-sleep-shell=false")
 		}
 	}
 
@@ -344,11 +344,11 @@ func (r *Registry) preflightThrash(name, argsJSON string, tc *TurnContext) error
 
 	// Escalate lock: hard-block same-class computer clicks/types (KD5)
 	if st.EscalateLock && isComputerClickClass(name, argsJSON) {
-		return fmt.Errorf("escalate lock active (ADR-0022): desktop/browser click or type blocked after stuck computer use. NEXT: computer_confirm (one human step), computer_screenshot/snapshot to re-assess, computer_exec/shell/API path, or a different action class — not another identical click or retype")
+		return fmt.Errorf("escalate lock active (ADR-0022): desktop/browser click or type blocked after stuck computer use. NEXT: computer_confirm or browser_handoff (one human step), computer_screenshot/browser_snapshot to re-assess, computer_exec/shell/API path, or a different action class — not another identical click or retype")
 	}
 
 	// Pending / stale computer_confirm cards must be Accept/Deny/Dismissed first.
-	if isComputerTool(name) && name != "computer_confirm" && name != "computer_list" && name != "computer_bind" && name != "computer_stop" {
+	if isComputerTool(name) && name != "computer_confirm" && name != "browser_handoff" && name != "computer_list" && name != "computer_bind" && name != "computer_stop" {
 		if r.ListPendingConfirms != nil && tc != nil {
 			pending := r.ListPendingConfirms(tc.SessionID)
 			if len(pending) == 0 {
@@ -441,7 +441,7 @@ func (r *Registry) preflightThrash(name, argsJSON string, tc *TurnContext) error
 	}
 
 	// Eval mutate hard limit (KD7)
-	if pol.EvalMutateMax > 0 && name == "computer_browser_act" {
+	if pol.EvalMutateMax > 0 && (name == "computer_browser_act" || name == "browser_act") {
 		var a struct {
 			Action string `json:"action"`
 			Text   string `json:"text"`
@@ -451,7 +451,7 @@ func (r *Registry) preflightThrash(name, argsJSON string, tc *TurnContext) error
 		if (act == "eval" || act == "evaluate") && isEvalMutate(a.Text) {
 			count := countTrue(st.EvalMutateRecent)
 			if count >= pol.EvalMutateMax {
-				return fmt.Errorf("eval-mutate limit: %d mutate evals in recent tools (max %d). Use computer_browser_act action=click_text|type|set_input_files instead of Runtime.evaluate clicks", count, pol.EvalMutateMax)
+				return fmt.Errorf("eval-mutate limit: %d mutate evals in recent tools (max %d). Use browser_act or computer_browser_act action=click_text|type|set_input_files instead of Runtime.evaluate clicks", count, pol.EvalMutateMax)
 			}
 		}
 	}
@@ -460,7 +460,7 @@ func (r *Registry) preflightThrash(name, argsJSON string, tc *TurnContext) error
 	if name == "computer_screenshot" && st.ScreenshotStreak >= 5 {
 		return fmt.Errorf("screenshot budget: %d consecutive screenshots. Act on the image (desktop click, browser act, or computer_confirm) or report status to the user", st.ScreenshotStreak)
 	}
-	if name == "computer_browser_act" {
+	if name == "computer_browser_act" || name == "browser_act" {
 		var a struct {
 			Action string `json:"action"`
 		}
@@ -544,9 +544,10 @@ func (r *Registry) postflightThrash(name, argsJSON, result string, tc *TurnConte
 			if st.ComputerFailStreak >= k {
 				st.EscalateLock = true
 			}
-		} else if name != "computer_screenshot" && name != "computer_browser_snapshot" {
+		} else if name != "computer_screenshot" && name != "computer_browser_snapshot" && name != "browser_snapshot" {
 			// progress-ish success resets streak (not pure observation)
-			if name == "computer_desktop_act" || name == "computer_browser_act" || name == "computer_browser_open" {
+			if name == "computer_desktop_act" || name == "computer_browser_act" || name == "computer_browser_open" ||
+				name == "browser_act" || name == "browser_open" {
 				st.ComputerFailStreak = 0
 			}
 		}
@@ -554,7 +555,7 @@ func (r *Registry) postflightThrash(name, argsJSON, result string, tc *TurnConte
 
 	// Eval mutate window
 	mutate := false
-	if name == "computer_browser_act" {
+	if name == "computer_browser_act" || name == "browser_act" {
 		var a struct {
 			Action string `json:"action"`
 			Text   string `json:"text"`
@@ -576,7 +577,7 @@ func (r *Registry) postflightThrash(name, argsJSON, result string, tc *TurnConte
 	} else {
 		st.ScreenshotStreak = 0
 	}
-	if name == "computer_browser_act" {
+	if name == "computer_browser_act" || name == "browser_act" {
 		var a struct {
 			Action string `json:"action"`
 		}
@@ -604,6 +605,9 @@ func isComputerFailResult(result string) bool {
 		strings.Contains(low, "anti-repeat") ||
 		strings.Contains(low, "snapshot error") ||
 		strings.Contains(low, "bot_wall") ||
+		strings.Contains(low, "auth_wall") ||
+		strings.Contains(low, "akam-sw") ||
+		strings.Contains(low, "bot/waf") ||
 		strings.Contains(low, "escalate lock") ||
 		strings.Contains(low, "ui_unchanged") ||
 		strings.Contains(low, "focus_changed") ||

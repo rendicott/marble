@@ -405,6 +405,183 @@
     }
   }
 
+  async function renderBrowserSection() {
+    try {
+      const res = await api("/api/settings/browser");
+      const cfg = res.config || {};
+      const path = res.config_path || "—";
+      const forced = !!res.forced_off;
+      const discovered = res.discovered || [];
+      const profiles = cfg.profiles || {};
+      const names = Object.keys(profiles).sort();
+      const chip = cfg.enabled && !forced
+        ? `<span class="settings-chip ok">enabled</span>`
+        : `<span class="settings-chip muted">off</span>`;
+      const binOpts = [`<option value="">auto-discover</option>`]
+        .concat(discovered.map((p) => `<option value="${escapeAttr(p)}" ${cfg.binary === p ? "selected" : ""}>${escapeHtml(p)}</option>`));
+      if (cfg.binary && discovered.indexOf(cfg.binary) < 0) {
+        binOpts.push(`<option value="${escapeAttr(cfg.binary)}" selected>${escapeHtml(cfg.binary)}</option>`);
+      }
+      const profileRows = names.map((name) => {
+        const p = profiles[name] || {};
+        const sys = (p.kind || "") === "system";
+        return `<tr>
+          <td><code>${escapeHtml(name)}</code>${sys ? ` <span class="settings-chip warn">attach-only</span>` : ""}</td>
+          <td>${escapeHtml(p.kind || "managed")}</td>
+          <td><input class="mono br-prof-dir" data-name="${escapeAttr(name)}" value="${escapeAttr(p.user_data_dir || "")}" ${forced ? "disabled" : ""} placeholder="${sys ? "platform default User Data" : "$MEMORY/browser/profiles/" + name}"/></td>
+          <td><input class="mono br-prof-pd" data-name="${escapeAttr(name)}" value="${escapeAttr(p.profile_directory || "Default")}" ${forced ? "disabled" : ""}/></td>
+          <td><input class="br-prof-label" data-name="${escapeAttr(name)}" value="${escapeAttr(p.label || "")}" ${forced ? "disabled" : ""}/></td>
+        </tr>`;
+      }).join("");
+      const defOpts = names.map((n) => `<option value="${escapeAttr(n)}" ${cfg.default_profile === n ? "selected" : ""}>${escapeHtml(n)}</option>`).join("");
+      els.pane.innerHTML = `
+        <h3>Local browser</h3>
+        <p class="hint">ADR-0044 Chrome/Chromium on this harness host. Google sign-in is a human step in a headful managed profile. System-kind profiles are <strong>attach-only</strong> because Chrome 136+ ignores <code>--remote-debugging-port</code> on the default user-data directory.</p>
+        <div class="settings-group">
+          <p class="hint" style="margin-top:0"><strong>Config file:</strong> <code class="mono">${escapeHtml(path)}</code> ${chip}
+            ${forced ? " · <strong>forced off by --browser-disable</strong>" : ""}</p>
+          <p class="hint">Resolved binary: <code>${escapeHtml(res.resolved_bin || "(none)")}</code>
+            ${res.version ? " · " + escapeHtml(res.version) : ""}</p>
+        </div>
+        <div class="settings-group">
+          <div class="settings-field">
+            <label><input type="checkbox" id="br-enabled" ${cfg.enabled ? "checked" : ""} ${forced ? "disabled" : ""}/> Enabled</label>
+          </div>
+          <div class="settings-field">
+            <label>Binary</label>
+            <select id="br-binary-pick" ${forced ? "disabled" : ""}>${binOpts.join("")}</select>
+            <input type="text" id="br-binary" class="mono" value="${escapeAttr(cfg.binary || "")}" ${forced ? "disabled" : ""} placeholder="custom path (overrides picker if filled)"/>
+          </div>
+          <div class="settings-field">
+            <label>Mode</label>
+            <select id="br-mode" ${forced ? "disabled" : ""}>
+              <option value="launch" ${cfg.mode !== "attach" ? "selected" : ""}>launch</option>
+              <option value="attach" ${cfg.mode === "attach" ? "selected" : ""}>attach (chrome://inspect, daily profile)</option>
+            </select>
+          </div>
+          <div class="settings-field">
+            <label><input type="checkbox" id="br-headless" ${cfg.headless ? "checked" : ""} ${forced ? "disabled" : ""}/> Headless (login handoff still forces headful)</label>
+          </div>
+          <div class="settings-field">
+            <label>CDP port (0 = ephemeral, loopback only)</label>
+            <input type="number" id="br-cdp-port" value="${escapeAttr(String(cfg.cdp_port || 0))}" ${forced ? "disabled" : ""}/>
+          </div>
+          <div class="settings-field">
+            <label>Attach endpoint (loopback only)</label>
+            <input type="text" id="br-attach" class="mono" value="${escapeAttr(cfg.attach_endpoint || "")}" ${forced ? "disabled" : ""} placeholder="http://127.0.0.1:9222"/>
+            <p class="hint">mode=attach connects to an already-running Chrome. Enable remote debugging at <code>chrome://inspect/#remote-debugging</code> and click Allow on each connection. Chrome 136+ refuses CDP on the default user-data directory unless inspect is on. Prefer a Marble-managed profile for unattended work.</p>
+          </div>
+          <div class="settings-field">
+            <label>Default profile</label>
+            <select id="br-default" ${forced ? "disabled" : ""}>${defOpts}</select>
+          </div>
+          <div class="settings-field">
+            <label>Sign-in policy</label>
+            <input type="text" value="human_handoff" disabled/>
+          </div>
+          <div class="settings-field">
+            <label>Allowed origins (one host per line; empty = any http(s))</label>
+            <textarea id="br-origins" rows="4" ${forced ? "disabled" : ""}>${escapeHtml((cfg.allowed_origins || []).join("\n"))}</textarea>
+          </div>
+        </div>
+        <div class="settings-group">
+          <h4>Profiles</h4>
+          <p class="hint">kind=system rows are attach-only on Chrome 136+: launch+CDP against the real User Data dir is refused. Sign in inside a Marble-managed profile instead.</p>
+          <table class="settings-table">
+            <thead><tr><th>Name</th><th>Kind</th><th>User-data-dir</th><th>Profile directory</th><th>Label</th></tr></thead>
+            <tbody>${profileRows || `<tr><td colspan="5" class="hint">No profiles</td></tr>`}</tbody>
+          </table>
+        </div>
+        <div class="settings-group">
+          <button type="button" class="icon-btn" id="br-save" ${forced ? "disabled" : ""}>Save browser.json</button>
+          <button type="button" class="icon-btn" id="br-probe" ${forced ? "disabled" : ""}>Probe</button>
+          <button type="button" class="icon-btn" id="br-login" ${forced ? "disabled" : ""}>Open profile for login</button>
+          <p class="hint model-editor-err" id="br-err" hidden></p>
+          <p class="hint" id="br-probe-out"></p>
+        </div>
+      `;
+      const errEl = document.getElementById("br-err");
+      const showErr = (e) => {
+        if (errEl) {
+          errEl.hidden = false;
+          errEl.textContent = e.message || String(e);
+        }
+        flashBanner(String(e.message || e), true);
+      };
+      const collect = () => {
+        const nextProfiles = {};
+        names.forEach((name) => {
+          const prev = profiles[name] || {};
+          const dirEl = document.querySelector('.br-prof-dir[data-name="' + name + '"]');
+          const pdEl = document.querySelector('.br-prof-pd[data-name="' + name + '"]');
+          const lbEl = document.querySelector('.br-prof-label[data-name="' + name + '"]');
+          nextProfiles[name] = {
+            kind: prev.kind || "managed",
+            user_data_dir: (dirEl && dirEl.value) || "",
+            profile_directory: (pdEl && pdEl.value) || "Default",
+            label: (lbEl && lbEl.value) || "",
+          };
+        });
+        const custom = ((document.getElementById("br-binary") || {}).value || "").trim();
+        const picked = ((document.getElementById("br-binary-pick") || {}).value || "").trim();
+        const origins = ((document.getElementById("br-origins") || {}).value || "")
+          .split("\n").map((s) => s.trim()).filter(Boolean);
+        return {
+          enabled: !!(document.getElementById("br-enabled") || {}).checked,
+          binary: custom || picked,
+          mode: (document.getElementById("br-mode") || {}).value || "launch",
+          headless: !!(document.getElementById("br-headless") || {}).checked,
+          cdp_bind: cfg.cdp_bind || "127.0.0.1",
+          cdp_port: parseInt((document.getElementById("br-cdp-port") || {}).value || "0", 10) || 0,
+          attach_endpoint: (document.getElementById("br-attach") || {}).value || "",
+          default_profile: (document.getElementById("br-default") || {}).value || "marble",
+          signin_policy: "human_handoff",
+          allowed_origins: origins,
+          profiles: nextProfiles,
+        };
+      };
+      const pick = document.getElementById("br-binary-pick");
+      const custom = document.getElementById("br-binary");
+      if (pick && custom) {
+        pick.onchange = () => {
+          custom.value = pick.value || "";
+        };
+      }
+      const saveBtn = document.getElementById("br-save");
+      if (saveBtn) {
+        saveBtn.onclick = async () => {
+          try {
+            await api("/api/settings/browser", { method: "PUT", body: JSON.stringify(collect()) });
+            flashBanner("Browser settings saved", false);
+            renderBrowserSection();
+          } catch (e) { showErr(e); }
+        };
+      }
+      const probeBtn = document.getElementById("br-probe");
+      if (probeBtn) {
+        probeBtn.onclick = async () => {
+          try {
+            const out = await api("/api/settings/browser", { method: "POST", body: JSON.stringify({ action: "probe" }) });
+            const el = document.getElementById("br-probe-out");
+            if (el) el.textContent = (out.version || "") + (out.binary ? " · " + out.binary : "") + (out.cdp_listening ? " · CDP listening" : "");
+          } catch (e) { showErr(e); }
+        };
+      }
+      const loginBtn = document.getElementById("br-login");
+      if (loginBtn) {
+        loginBtn.onclick = async () => {
+          try {
+            const profile = (document.getElementById("br-default") || {}).value || "marble";
+            await api("/api/settings/browser", { method: "POST", body: JSON.stringify({ action: "open_login", profile }) });
+            flashBanner("Opened profile for login", false);
+          } catch (e) { showErr(e); }
+        };
+      }
+    } catch (e) {
+      els.pane.innerHTML = `<h3>Browser</h3><p class="hint model-editor-err">${escapeHtml(e.message || String(e))}</p>`;
+    }
+  }
+
   const SINK_TYPES = [
     { id: "orb", label: "orb — publish to an Orb topic" },
     { id: "webhook", label: "webhook — any HTTP endpoint" },
@@ -2338,6 +2515,9 @@
     } else if (section === "tts") {
       els.pane.innerHTML = `<h3>TTS</h3><p class="hint">Loading…</p>`;
       renderTTSSection();
+    } else if (section === "browser") {
+      els.pane.innerHTML = `<h3>Browser</h3><p class="hint">Loading…</p>`;
+      renderBrowserSection();
     } else if (section === "sinks") {
       els.pane.innerHTML = `<h3>Sinks</h3><p class="hint">Loading…</p>`;
       renderSinksSection();

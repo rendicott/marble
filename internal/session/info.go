@@ -45,6 +45,8 @@ type InfoSession struct {
 	SubprocessContext *agentproc.ContextSpec `json:"subprocess_context,omitempty"`
 	// AgentCWD is the routed-agent project directory, relative to the workspace.
 	AgentCWD string `json:"agent_cwd,omitempty"`
+	// BrowserProfile is the ADR-0044 per-session local browser profile override.
+	BrowserProfile string `json:"browser_profile,omitempty"`
 }
 
 // InfoTTSArtifact is one session audio attachment produced by TTS (ADR-0027).
@@ -211,6 +213,7 @@ func (r *Registry) Info(id string) (*InfoResponse, error) {
 			LastPeerAction:    sum.LastPeerAction,
 			SubprocessContext: sum.SubprocessContext,
 			AgentCWD:          sum.AgentCWD,
+			BrowserProfile:    sum.BrowserProfile,
 		}
 		if sum.LastPeerActionAt != nil {
 			t := sum.LastPeerActionAt.UTC().Format(time.RFC3339)

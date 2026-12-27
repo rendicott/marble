@@ -390,6 +390,7 @@
         }
         ${row("Workspace", `<code class="si-path">${esc(s.workspace || "—")}</code>`)}
         ${row("Project directory", `<code class="si-path">${esc(s.agent_cwd || "(workspace root)")}</code>`)}
+        ${s.browser_profile ? row("Browser profile", `<code>${esc(s.browser_profile)}</code>`) : ""}
         ${row(
           "Markdown",
           `<code class="si-path">${esc(s.md_path || "—")}</code>`,

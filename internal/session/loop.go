@@ -731,8 +731,13 @@ func (r *Runner) runTurn(s *Session) {
 			})
 			s.mu.Unlock()
 
-			for _, call := range msg.ToolCalls {
+			for i, call := range msg.ToolCalls {
 				if err := ctx.Err(); err != nil {
+					// Close the rest of this parallel round so history never
+					// carries unanswered tool_calls (session 0wjk29hb6x).
+					r.completeOpenToolCalls(s, msg.ToolCalls, i,
+						"[harness] not run: turn stopped before this call executed. Send a message to resume.",
+						em.CapImages)
 					stopNote = stopMessage(err, s)
 					if r.shouldAutoContinueOnErr(err, s) {
 						r.autoStopAndContinueTC(s, stopNote, "auto:hard-wall", tc)
@@ -797,6 +802,12 @@ func (r *Runner) runTurn(s *Session) {
 				}
 				s.publish(Event{Type: "message", Message: &tm})
 				if stopForToolChain(s.addToolChain(1), hard) {
+					// Remaining calls in this parallel round never ran. Record
+					// synthetic results so the next send is a complete round
+					// (session 0wjk29hb6x: cap stop after c0 left c1 open).
+					r.completeOpenToolCalls(s, msg.ToolCalls, i+1,
+						"[harness] not run: tool-row cap reached before this call executed. Send a message to resume.",
+						em.CapImages)
 					reason := toolChainStopReason(s.toolChainCount(), hard)
 					r.forceEndAssistant(s, reason, "continue")
 					s.finalizeTurnProgress("error", reason)
@@ -1409,6 +1420,41 @@ func shouldAutoTitleLocked(s *Session) bool {
 		return false
 	}
 	return true
+}
+
+// completeOpenToolCalls records synthetic tool results for calls that never
+// ran because the turn stopped mid-round. UI, history, and events match a
+// normal result so the round stays complete for strict providers.
+func (r *Runner) completeOpenToolCalls(s *Session, calls []model.ToolCall, from int, result string, capImages bool) {
+	if s == nil || from < 0 || from >= len(calls) {
+		return
+	}
+	for _, call := range calls[from:] {
+		name := strings.TrimSpace(call.Function.Name)
+		if name == "" {
+			name = "tool"
+		}
+		s.appendStep(TurnStep{
+			Kind:   "tool_result",
+			Tool:   name,
+			Detail: truncateOneLine(result, resultTailMax),
+		})
+		s.publish(Event{
+			Type: "tool",
+			Tool: &ToolInfo{ID: call.ID, Name: name, Args: call.Function.Arguments, Result: result, Phase: "result"},
+		})
+		s.publishTurnProgress()
+		if r.Reg != nil {
+			r.Reg.logEvent(s, "tool_result", "tool", result, name, call.ID, "", nil, nil, nil, nil, nil, "", "")
+		}
+		s.mu.Lock()
+		tm, omitNote := recordToolResultLocked(s, name, call.ID, result, capImages)
+		s.mu.Unlock()
+		if omitNote != "" {
+			r.advisory(s, omitNote)
+		}
+		s.publish(Event{Type: "message", Message: &tm})
+	}
 }
 
 // recordToolResultLocked appends the tool UI row + model history.

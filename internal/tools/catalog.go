@@ -17,6 +17,16 @@ type CatalogEntry struct {
 // Catalog returns native built-ins plus discovered MCP tools (stable order).
 func (r *Registry) Catalog() []CatalogEntry {
 	out := NativeCatalog()
+	if r == nil || r.Browser == nil || !r.Browser.Enabled() {
+		filtered := make([]CatalogEntry, 0, len(out))
+		for _, e := range out {
+			if strings.HasPrefix(e.Name, "browser_") {
+				continue
+			}
+			filtered = append(filtered, e)
+		}
+		out = filtered
+	}
 	if r != nil && r.MCP != nil {
 		out = append(out, MCPCatalog(r.MCP)...)
 	}

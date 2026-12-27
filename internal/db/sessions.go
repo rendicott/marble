@@ -24,7 +24,57 @@ type SessionRow struct {
 	SubprocessContext string // JSON {context,max_chars}; empty = inherit (ADR-0031)
 	// AgentCWD is a project directory relative to the workspace. Empty means the workspace root.
 	AgentCWD string
-	MDPath   string
+	// BrowserProfile is the per-session local browser profile override (ADR-0044).
+	BrowserProfile string
+	MDPath         string
+}
+
+// migrateV16toV17 adds sessions.browser_profile.
+func (d *DB) migrateV16toV17() error {
+	if d.SQL == nil {
+		return fmt.Errorf("no database")
+	}
+	tx, err := d.SQL.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'browser_profile'`).Scan(&n); err != nil {
+		return fmt.Errorf("migrate v17: %w", err)
+	}
+	if n == 0 {
+		if _, err := tx.Exec(`ALTER TABLE sessions ADD COLUMN browser_profile TEXT NOT NULL DEFAULT ''`); err != nil && !sqliteDuplicateColumn(err) {
+			return fmt.Errorf("migrate v17: %w", err)
+		}
+	}
+	if _, err := tx.Exec(`UPDATE schema_meta SET schema_version = 17, updated_at = ? WHERE id = 1`, UTCNow()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// SetSessionBrowserProfile sets sessions.browser_profile.
+func (d *DB) SetSessionBrowserProfile(sessionID, profile string) error {
+	if !d.Writable() {
+		return fmt.Errorf("db not writable")
+	}
+	_, err := d.SQL.Exec(`UPDATE sessions SET browser_profile=?, updated_at=? WHERE id=?`,
+		profile, time.Now().UTC().Format(time.RFC3339), sessionID)
+	return err
+}
+
+// GetSessionBrowserProfile returns the session override or "".
+func (d *DB) GetSessionBrowserProfile(sessionID string) (string, error) {
+	if !d.Writable() {
+		return "", nil
+	}
+	var id string
+	err := d.SQL.QueryRow(`SELECT COALESCE(browser_profile,'') FROM sessions WHERE id=?`, sessionID).Scan(&id)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return id, err
 }
 
 // migrateV12toV13 adds sessions.agent_cwd. Fresh databases reach v13 through
@@ -70,8 +120,8 @@ func (d *DB) UpsertSession(s SessionRow) error {
 		closed = s.ClosedAt.String
 	}
 	_, err := d.SQL.Exec(`
-		INSERT INTO sessions (id, title, status, created_at, updated_at, closed_at, message_count, dirty, workspace, model, model_id, md_path, computer_id, agent_preset_id, subprocess_context, agent_cwd)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO sessions (id, title, status, created_at, updated_at, closed_at, message_count, dirty, workspace, model, model_id, md_path, computer_id, agent_preset_id, subprocess_context, agent_cwd, browser_profile)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			title=excluded.title,
 			status=excluded.status,
@@ -86,8 +136,9 @@ func (d *DB) UpsertSession(s SessionRow) error {
 			computer_id=excluded.computer_id,
 			agent_preset_id=excluded.agent_preset_id,
 			subprocess_context=excluded.subprocess_context,
-			agent_cwd=excluded.agent_cwd
-	`, s.ID, s.Title, s.Status, s.CreatedAt, s.UpdatedAt, closed, s.MessageCount, dirty, s.Workspace, s.Model, s.ModelID, s.MDPath, s.ComputerID, s.AgentPresetID, s.SubprocessContext, s.AgentCWD)
+			agent_cwd=excluded.agent_cwd,
+			browser_profile=excluded.browser_profile
+	`, s.ID, s.Title, s.Status, s.CreatedAt, s.UpdatedAt, closed, s.MessageCount, dirty, s.Workspace, s.Model, s.ModelID, s.MDPath, s.ComputerID, s.AgentPresetID, s.SubprocessContext, s.AgentCWD, s.BrowserProfile)
 	return err
 }
 
@@ -97,7 +148,7 @@ func (d *DB) ListSessions(includeClosed bool) ([]SessionRow, error) {
 	if !d.Writable() {
 		return nil, nil
 	}
-	q := `SELECT id, title, status, created_at, updated_at, closed_at, message_count, dirty, workspace, model, model_id, md_path, COALESCE(computer_id,''), COALESCE(agent_preset_id,''), COALESCE(subprocess_context,''), COALESCE(agent_cwd,'')
+	q := `SELECT id, title, status, created_at, updated_at, closed_at, message_count, dirty, workspace, model, model_id, md_path, COALESCE(computer_id,''), COALESCE(agent_preset_id,''), COALESCE(subprocess_context,''), COALESCE(agent_cwd,''), COALESCE(browser_profile,'')
 		FROM sessions`
 	if !includeClosed {
 		q += ` WHERE status != 'closed'`
@@ -113,7 +164,7 @@ func (d *DB) ListSessions(includeClosed bool) ([]SessionRow, error) {
 		var s SessionRow
 		var dirty int
 		if err := rows.Scan(&s.ID, &s.Title, &s.Status, &s.CreatedAt, &s.UpdatedAt, &s.ClosedAt,
-			&s.MessageCount, &dirty, &s.Workspace, &s.Model, &s.ModelID, &s.MDPath, &s.ComputerID, &s.AgentPresetID, &s.SubprocessContext, &s.AgentCWD); err != nil {
+			&s.MessageCount, &dirty, &s.Workspace, &s.Model, &s.ModelID, &s.MDPath, &s.ComputerID, &s.AgentPresetID, &s.SubprocessContext, &s.AgentCWD, &s.BrowserProfile); err != nil {
 			return nil, err
 		}
 		s.Dirty = dirty != 0

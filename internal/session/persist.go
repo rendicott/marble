@@ -31,6 +31,7 @@ func (r *Registry) syncSessionRow(s *Session) {
 		Model:             model,
 		ModelID:           s.ModelID,
 		ComputerID:        s.ComputerID,
+		BrowserProfile:    s.BrowserProfile,
 		AgentPresetID:     s.AgentPresetID,
 		AgentCWD:          s.AgentCWD,
 		SubprocessContext: encodeSubprocessContext(s.subprocessContext),

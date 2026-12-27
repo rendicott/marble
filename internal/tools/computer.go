@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/rendicott/marble/internal/browser"
 	"github.com/rendicott/marble/internal/peerhub"
 )
 
@@ -672,6 +673,16 @@ func (r *Registry) computerBrowser(argsJSON string, tc *TurnContext, kind string
 	}
 	cid, _ := args["computer_id"].(string)
 	delete(args, "computer_id")
+	if kind == "browser_act" {
+		req, perr := browser.ParseActRequest(argsJSON)
+		if perr != nil {
+			return "", perr
+		}
+		if err := browser.CheckPeerActAction(req.Action); err != nil {
+			return "", err
+		}
+		args["action"] = req.Action
+	}
 	res, err := r.peerCall(tc, cid, kind, args, 120*time.Second)
 	if err != nil {
 		msg := err.Error()
@@ -695,9 +706,12 @@ func (r *Registry) computerBrowser(argsJSON string, tc *TurnContext, kind string
 	}
 	if res.Text != "" {
 		text := res.Text
+		if kind == "browser_snapshot" || kind == "browser_act" || kind == "browser_open" || kind == "browser_tabs" {
+			text = annotatePeerBrowserResult(kind, text)
+		}
 		if strings.Contains(text, "snapshot error") || strings.Contains(text, "cdp timeout") ||
 			strings.Contains(text, "akam-sw") || strings.Contains(text, "bot_wall") ||
-			strings.Contains(text, "bot/WAF") {
+			strings.Contains(text, "bot/WAF") || browser.IsBotWall(text) {
 			text += "\n// NEXT: computer_screenshot then desktop click or report UI; stop CDP retries"
 			if shot, shotErr := r.computerScreenshot(mustJSON(map[string]string{"computer_id": cid}), tc); shotErr == nil {
 				text += "\n// auto-screenshot after CDP fail hint:\n" + shot
@@ -707,6 +721,42 @@ func (r *Registry) computerBrowser(argsJSON string, tc *TurnContext, kind string
 	}
 	b, _ := json.Marshal(map[string]interface{}{"ok": res.OK, "meta": res.Meta})
 	return string(b), nil
+}
+
+// annotatePeerBrowserResult scrubs snapshot/act text and reuses local auth-wall
+// and bot-wall detectors. Transport stays on PeerHub.
+func annotatePeerBrowserResult(kind, text string) string {
+	pageURL := ""
+	if kind == "browser_snapshot" || kind == "browser_open" || kind == "browser_act" {
+		pageURL = peerSnapshotURL(text)
+	}
+	return browser.AnnotatePeerBrowserText(pageURL, text)
+}
+
+func peerSnapshotURL(text string) string {
+	// Snapshots often embed "url":"https://..." from the peer CDP payload.
+	const key = `"url"`
+	i := strings.Index(text, key)
+	if i < 0 {
+		low := strings.ToLower(text)
+		if j := strings.Index(low, "https://"); j >= 0 {
+			rest := text[j:]
+			if k := strings.IndexAny(rest, " \n\t\"'"); k > 0 {
+				return rest[:k]
+			}
+			return rest
+		}
+		return ""
+	}
+	rest := text[i+len(key):]
+	rest = strings.TrimLeft(rest, " :")
+	if strings.HasPrefix(rest, `"`) {
+		rest = rest[1:]
+		if k := strings.Index(rest, `"`); k >= 0 {
+			return rest[:k]
+		}
+	}
+	return ""
 }
 
 // computerBrowserEnsure attaches to or launches the operator's Chrome with CDP on the peer.

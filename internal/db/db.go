@@ -29,7 +29,8 @@ import (
 // v14: session_search + session_search_terms (ADR-0037)
 // v15: watch_jobs (ADR-0041)
 // v16: tool_call_log (tool-call telemetry)
-const CurrentSchemaVersion = 16
+// v17: sessions.browser_profile (ADR-0044 per-session profile override)
+const CurrentSchemaVersion = 17
 
 // Mode is normal dual-write or limp (files-only).
 type Mode string
@@ -199,6 +200,10 @@ func (d *DB) upgradeSchema(fromVer int) error {
 			}
 		case 15:
 			if err := d.migrateV15toV16(); err != nil {
+				return err
+			}
+		case 16:
+			if err := d.migrateV16toV17(); err != nil {
 				return err
 			}
 		default:

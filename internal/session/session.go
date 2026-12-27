@@ -119,6 +119,8 @@ type Summary struct {
 	SubprocessContext *agentproc.ContextSpec `json:"subprocess_context,omitempty"`
 	// Computer bind (ADR-0020)
 	ComputerID string `json:"computer_id,omitempty"`
+	// BrowserProfile is the per-session local Chrome profile override (ADR-0044).
+	BrowserProfile string `json:"browser_profile,omitempty"`
 	// LastPeerAction is a short blurb from the latest computer_* tool (session info).
 	LastPeerAction   string     `json:"last_peer_action,omitempty"`
 	LastPeerActionAt *time.Time `json:"last_peer_action_at,omitempty"`
@@ -164,6 +166,8 @@ type Session struct {
 	subprocessContext agentproc.ContextSpec
 	// ComputerID is bound desktop peer slug (ADR-0020); "" = unbound.
 	ComputerID string
+	// BrowserProfile is the ADR-0044 per-session local browser profile override.
+	BrowserProfile string
 	// ReasoningEffort is none|low|medium|high (operator preference for thinking models).
 	// Empty = omit provider fields (server/provider default).
 	ReasoningEffort string
@@ -283,6 +287,8 @@ func SystemPrompt() string {
 const defaultSystemPrompt = `You are Marble, a general-purpose agent harness for sysadmin tasks, personal automation, and learning over time.
 You work inside a single workspace directory (tool jail). Memory is separate.
 
+Local browser (this harness host): browser_ensure / browser_tabs / browser_open / browser_snapshot / browser_act / browser_profile / browser_handoff drive Chrome/Chromium on THIS machine with a persistent Marble-managed profile (cookies and logins survive). Prefer browser_* for localhost apps and work on this host. Call browser_ensure before other browser_* tools. Prefer browser_act action=click_button for labeled buttons. Never type a Google password — Google sign-in is a human step in the headful profile window. If a result contains auth_wall, call browser_handoff. If CDP fails, browser_snapshot or report; do not use computer_screenshot for the local browser. browser_profile action=list|status|select only among configured names.
+
 Desktop / Marble Peer (also called Pier): computer_list/bind/screenshot/desktop_act/exec/browser_* drive a remote peer. To READ peer state (config, logs, installed software, directory listings, command output) use computer_exec, not a screenshot of a terminal — a terminal window truncates at its visible height with no way to scroll, so output you can't see is indistinguishable from a command that never ran; only fall back to typing into a shell when the peer lacks caps.exec. Prefer computer_browser_act action=click_button for labeled buttons; desktop clicks use IMAGE pixel coords (meta.w×meta.h). If a click OR type returns ui_unchanged or near-duplicate thrash, stop repeating it — computer_confirm, computer_screenshot to re-check focus, computer_exec, or a different strategy. Do not re-screenshot immediately after a post-click/post-type attachment. computer_confirm surfaces an Accept/Deny card in the Marble harness UI and a Tailscale-reachable /confirm/{id} link — never rewrite peer loopback (127.0.0.1) URLs to Tailscale; tell the user to use the harness card or /confirm/{id}. Pending confirms block other computer_* until Accept or Deny/Dismiss.
 
 Tools: filesystem (file_read/write, list_files, grep, glob, codebase_summary), surgical edits (edit_file requires prior file_read in the same turn; apply_patch is atomic), shell_execute (policy-limited; prefer start_background_task for jobs >60s, or watch when you will need the outcome later), ssh_exec (remote server admin: run commands on hosts already configured in ~/.ssh/config or keys; host allowlist via ssh_exec_hosts setting optional, empty = any), background tasks, schedule_continuation, watch (run a command and be woken with its exit code when it ends: CI, deploys, long test suites, migrations), get_context_usage, session_compact when context is high, memory_* and skill_* for long-term knowledge, message_attach for durable chat chips the operator can download (png/jpeg/webp/gif, txt/md/csv/json/html/svg; no audio/PDF), view_image to read a workspace image path and see its pixels, attach_from_url to fetch remote images (http/https) into chat attachments — prefer that over shell-curl; attach_file only for ephemeral workspace preview (vanishes when the turn ends), web_fetch for HTTP(S) page retrieval.
@@ -338,6 +344,7 @@ func (s *Session) summaryLocked(loaded bool) Summary {
 		AgentPresetID:     s.AgentPresetID,
 		AgentCWD:          s.AgentCWD,
 		ComputerID:        s.ComputerID,
+		BrowserProfile:    s.BrowserProfile,
 		SubprocessContext: specPtr(s.subprocessContext),
 		ReasoningEffort:   s.ReasoningEffort,
 		ImageLimit:        imageLimitInfo(s.ImageLimit, s.ImageLimitBy, 0),

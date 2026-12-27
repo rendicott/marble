@@ -1856,6 +1856,19 @@ a.icon-btn {
   background: var(--sidebar);
 }
 .settings-group .hint { margin-bottom: 0.65rem; }
+.settings-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+}
+.settings-table th,
+.settings-table td {
+  border-bottom: 1px solid var(--border);
+  padding: 0.35rem 0.4rem;
+  text-align: left;
+  vertical-align: top;
+}
+.settings-table input { width: 100%; }
 .settings-pane .hint {
   font-size: 0.78rem;
   color: var(--muted);

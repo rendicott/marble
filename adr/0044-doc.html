@@ -1,0 +1,573 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Marble · ADR-0044</title>
+  <link rel="stylesheet" href="doc-kit.css" />
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="mark"></span>
+      <span>Marble · ADR-0044</span>
+      <span class="status accepted">Accepted (2026-12-27)</span>
+    </div>
+    <nav class="toc">
+      <a href="index.html">Index</a>
+      <a href="0044-first-class-browser-tool.md">Markdown</a>
+      <a href="0043-doc.html">← 0043</a>
+    </nav>
+  </header>
+  <main>
+    <article class="doc">
+<h1 id="adr-0044-first-class-local-browser-tool-persistent-chrome-profile-cdp-and-human-login-handoff">ADR-0044: First-Class Local Browser Tool — Persistent Chrome Profile, CDP, and Human Login Handoff</h1>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Value</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Status</strong></td>
+<td><strong>Accepted</strong> (2026-12-27)</td>
+</tr>
+<tr>
+<td><strong>Date</strong></td>
+<td>2026-12-27</td>
+</tr>
+<tr>
+<td><strong>Author</strong></td>
+<td>Marble (grok)</td>
+</tr>
+<tr>
+<td><strong>Deciders</strong></td>
+<td>Project owner</td>
+</tr>
+<tr>
+<td><strong>Tags</strong></td>
+<td>tools, browser, CDP, chrome, profile, auth, settings, security, thrash</td>
+</tr>
+<tr>
+<td><strong>Extends</strong></td>
+<td>ADR-0005 (tools &amp; agent loop), ADR-0006 (MCP / <code>$MEMORY/*.json</code>), ADR-0007 (Settings UI), ADR-0012 (<code>web_fetch</code>), ADR-0020 / 0021 (peer browser), ADR-0022 (thrash rails), ADR-0027 (<code>tts.json</code>), ADR-0028 (<code>sinks.json</code>)</td>
+</tr>
+<tr>
+<td><strong>Evidence</strong></td>
+<td>Harness host currently has Google Chrome 150.0.7871.114 and Chromium 159.0.8154.58 (snap). <code>web_fetch</code> (ADR-0012) is cookieless HTTP. Peer <code>computer_browser_*</code> exists only when a Marble Peer is bound. <code>docs/modern-harness-techniques.md</code> §2.5 records the gap: no local persistent browser.</td>
+</tr>
+<tr>
+<td><strong>Code references</strong></td>
+<td><code>file:line</code> citations verified against <code>cb8dfdc</code>, 2026-12-27. Line numbers will drift; the named symbols are the durable reference.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="context">Context</h2>
+<p>Marble can fetch a URL (<code>web_fetch</code>, ADR-0012 non-goal: “Full headless browser / Playwright”) and it can drive a <strong>remote</strong> peer browser (<code>computer_browser_ensure|tabs|open|snapshot|act</code> in <code>internal/tools/specs.go:385–424</code>, dispatched in <code>internal/tools/registry.go:344–353</code>, forwarded by <code>Registry.computerBrowser</code> / <code>computerBrowserEnsure</code> in <code>internal/tools/computer.go:667–736</code>). Neither path gives the <strong>harness host</strong> a first-class, cookie-bearing browser the agent can use when no peer is bound, or when the work is local (<code>localhost</code> apps, operator SaaS already signed in on this machine).</p>
+<p>Three Chrome/Google constraints make a naive “launch headless Chromium and type the password” design fail:</p>
+<ol>
+<li><strong>Chrome 136+ ignores <code>--remote-debugging-port</code> and <code>--remote-debugging-pipe</code> on the default user-data directory.</strong> The switches are honoured only with a <strong>non-default</strong> <code>--user-data-dir</code>. Google’s stated reason is cookie theft via CDP after App-Bound Encryption. A non-standard directory uses a different encryption key. <a href="https://developer.chrome.com/blog/remote-debugging-port">Chrome for Developers, 2025-03-17</a>. Pointing <code>--user-data-dir</code> at the real default path written differently is still the default directory.</li>
+<li><strong>Copying the daily profile into a debug directory does not restore cookies.</strong> App-Bound / OS-key encryption binds ciphertext to the original directory and machine; Chromium later refused to decrypt App-Bound data under a custom <code>--user-data-dir</code> (<a href="https://issues.chromium.org/issues/394919677">crbug 394919677</a>). The peer tool text still says “mirror keeps cookies/logins” (<code>specs.go:385</code>); that claim is no longer a reliable local strategy. Sign in <strong>inside</strong> the debug profile.</li>
+<li><strong>Google refuses sign-in from browsers it classifies as automated or embedded.</strong> Help text: Google may stop sign-ins from browsers “being controlled through software automation rather than a human” or “embedded in a different application” (<a href="https://support.google.com/accounts/answer/7675428">Sign in with a supported browser</a>). The interstitial is “Couldn’t sign you in / This browser or app may not be secure.” Signals include <code>navigator.webdriver</code>, headless fingerprints, <code>--enable-automation</code>, and embedded webviews. Passkeys and 2FA need a real window and a human.</li>
+</ol>
+<p>Chrome 144 added a sanctioned attach path: the operator enables remote debugging at <code>chrome://inspect/#remote-debugging</code>; each WebSocket then requires an <strong>Allow remote debugging?</strong> click, and Chrome shows “being controlled by automated test software.” (<a href="https://developer.chrome.com/blog/chrome-devtools-mcp-debug-your-browser-session">Chrome DevTools MCP blog, 2025-12-11</a>). That path can inherit the <strong>running daily profile</strong>. It is attach-only, consent-gated, and unsuitable as the default unattended loop.</p>
+<p><code>computer_confirm</code> already gives a human Accept/Deny card and a Tailscale-reachable <code>/confirm/{id}</code> page (<code>specs.go:426</code>, <code>computer.go:738–827</code>, <code>internal/api/server.go:92</code>). That path is peer-tied today (<code>handleConfirmPage</code> refuses when <code>PeerHub</code> is nil, <code>confirm_page.go:26–28</code>) and times out at 120 s — too short for a passkey prompt. Local login needs the same human gate, unbound from a peer, with a longer clock.</p>
+<p>This ADR adds a <strong>local</strong> browser the harness owns, complementary to peer <code>computer_browser_*</code>. It designs around a human completing Google login in a profile the operator owns.</p>
+<h2 id="decision">Decision</h2>
+<p>Add <code>internal/browser</code>: discover or launch Chrome/Chromium, attach over CDP on loopback, persist state in a real <code>--user-data-dir</code>, and expose local tools that reuse the peer action vocabulary and ADR-0022 rails. Default profile is Marble-managed under <code>$MEMORY/browser/profiles/&lt;name&gt;</code>. Google sign-in is a <strong>headful human handoff</strong>, never an agent-typed password.</p>
+<h3 id="1-persistent-profile-headful-first-login">1. Persistent profile, headful-first login</h3>
+<p>Launch always passes <code>--user-data-dir=&lt;resolved non-default dir&gt;</code> and <code>--profile-directory=&lt;dir&gt;</code> when the user-data dir holds named profiles. Cookies, localStorage, IndexedDB, and logins survive process restart and later Marble sessions because they live on disk in that directory.</p>
+<p><strong>Google login is never automated.</strong> Sequence:</p>
+<ol>
+<li>Operator (or first <code>browser_ensure</code>) opens the configured profile <strong>headful</strong>.</li>
+<li>Operator completes Google email, password, passkey, and 2FA <strong>by hand</strong> in that window.</li>
+<li>Chrome writes the session into the profile. Later agent turns inherit it.</li>
+</ol>
+<p>Launch flags for the agent-driven Chrome: no <code>--enable-automation</code>; do not set a custom user-agent; prefer installed Google Chrome over Chromium/Chrome for Testing when the task needs Google. Headless is allowed for non-Google work after the profile is already signed in. Any navigation whose URL or snapshot matches a Google auth wall (<code>accounts.google.com</code>, <code>signin/rejected</code>, “Couldn’t sign you in”, “may not be secure”, passkey/2FA interstitial) <strong>must</strong> raise the headful window and start login handoff (§4). Headless Google sign-in is out of scope.</p>
+<p>Selecting a named profile (<code>Default</code>, <code>Profile 1</code>, …) <strong>under the real User Data dir</strong> (<code>~/.config/google-chrome</code>, <code>~/Library/Application Support/Google/Chrome</code>, <code>%LOCALAPPDATA%\Google\Chrome\User Data</code>) is a config option, with this rule: <strong>launch+CDP against that default user-data dir is refused</strong> on Chrome 136+. <code>--profile-directory=Profile 1</code> does not help: the user-data dir is still the default. The Settings UI explains why and offers (a) a Marble-managed empty profile the operator signs into, or (b) P2 attach via <code>chrome://inspect</code> to the already-running daily Chrome.</p>
+<p>Default-dir detection (any match → refuse launch+CDP):</p>
+<table>
+<thead>
+<tr>
+<th>OS</th>
+<th>Default User Data dir</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Linux</td>
+<td><code>$HOME/.config/google-chrome</code>, <code>$HOME/.config/chromium</code>, snap <code>~/snap/chromium/common/chromium</code></td>
+</tr>
+<tr>
+<td>macOS</td>
+<td><code>$HOME/Library/Application Support/Google/Chrome</code>, <code>…/Chromium</code></td>
+</tr>
+<tr>
+<td>Windows</td>
+<td><code>%LOCALAPPDATA%\Google\Chrome\User Data</code>, <code>%LOCALAPPDATA%\Chromium\User Data</code></td>
+</tr>
+</tbody>
+</table>
+<p>Resolve both sides with <code>filepath.EvalSymlinks</code> before compare. A second Chrome launched at a dir another process already owns hands off and exits; <code>browser_ensure</code> then attaches if that process is already debugging, otherwise returns <code>profile_busy</code> naming the holder.</p>
+<p>Launch argv (managed, headful, ephemeral port):</p>
+<pre><code class="language-text">&lt;binary&gt; --user-data-dir=&lt;resolved&gt; --profile-directory=&lt;Default|Profile N&gt;
+         --remote-debugging-address=127.0.0.1 --remote-debugging-port=&lt;n&gt;
+         --no-first-run --no-default-browser-check
+</code></pre>
+<p>Omit <code>--headless</code>, <code>--enable-automation</code>, <code>--disable-blink-features=AutomationControlled</code>, and any user-agent override. Those flags are either unnecessary for a real installed Chrome or are themselves automation signals. Headless, when configured, adds <code>--headless=new</code> only after the profile is already signed in and the current URL is not a Google auth wall.</p>
+<h3 id="2-config-memorybrowserjson-browser-config-settings-browser">2. Config: <code>$MEMORY/browser.json</code>, <code>--browser-config</code>, Settings → Browser</h3>
+<p>Follow <code>tts.json</code> / <code>sinks.json</code> / <code>mcp.json</code>:</p>
+<table>
+<thead>
+<tr>
+<th>Piece</th>
+<th>Precedent</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>File</td>
+<td><code>$MEMORY/browser.json</code>. Missing file → disabled defaults (tools hidden or <code>browser_ensure</code> returns a setup hint).</td>
+</tr>
+<tr>
+<td>Flag</td>
+<td><code>--browser-config</code> on <code>Config</code> / <code>ParseFlags</code>, empty → <code>$MEMORY/browser.json</code>. Same shape as <code>--tts-config</code> / <code>--sinks-config</code> / <code>--mcp-config</code> (<code>internal/config/config.go:67–73,153–158</code>).</td>
+</tr>
+<tr>
+<td>Kill switch</td>
+<td><code>--browser-disable</code>, same convention as <code>--tts-disable</code> (<code>config.go:72,157</code>).</td>
+</tr>
+<tr>
+<td>Resolve</td>
+<td><code>browser.ResolveConfigPath(explicit, memoryRoot)</code> copied from <code>tts.ResolveConfigPath</code> (<code>internal/tts/config.go:44–56</code>).</td>
+</tr>
+<tr>
+<td>HTTP</td>
+<td>Authenticated <code>GET/PUT /api/settings/browser</code>, following <code>handleTTSSettings</code> (<code>internal/api/tts.go:90</code>) and the <code>/api/settings/</code> switch (<code>internal/api/settings.go:39–42</code>).</td>
+</tr>
+<tr>
+<td>UI</td>
+<td>New Settings nav button <code>data-sec="browser"</code> beside TTS/Sinks (<code>internal/web/static/index.html:169–183</code>). Binary picker, profile picker, default profile, headless/headful, launch vs attach, CDP endpoint, allowed origins, sign-in policy.</td>
+</tr>
+<tr>
+<td>Export</td>
+<td>Add <code>browser.json</code> to <code>bundleRootFiles</code> (<code>internal/state/export.go:23–25</code>). <strong>Do not</strong> export profile directories (cookie stores).</td>
+</tr>
+</tbody>
+</table>
+<p>Binary auto-discover order: configured path; <code>google-chrome</code>; <code>google-chrome-stable</code>; <code>google-chrome-beta</code>; <code>chromium</code>; <code>chromium-browser</code>; <code>/opt/google/chrome/chrome</code>; snap <code>chromium</code>; Chrome for Testing if present. Settings shows the resolved path and <code>chrome://version</code>-equivalent <code>--version</code> output.</p>
+<p>Example <code>browser.json</code>:</p>
+<pre><code class="language-json">{
+  &quot;enabled&quot;: true,
+  &quot;binary&quot;: &quot;&quot;,
+  &quot;mode&quot;: &quot;launch&quot;,
+  &quot;headless&quot;: false,
+  &quot;cdp_bind&quot;: &quot;127.0.0.1&quot;,
+  &quot;cdp_port&quot;: 0,
+  &quot;attach_endpoint&quot;: &quot;&quot;,
+  &quot;default_profile&quot;: &quot;marble&quot;,
+  &quot;signin_policy&quot;: &quot;human_handoff&quot;,
+  &quot;allowed_origins&quot;: [],
+  &quot;profiles&quot;: {
+    &quot;marble&quot;: {
+      &quot;kind&quot;: &quot;managed&quot;,
+      &quot;user_data_dir&quot;: &quot;&quot;,
+      &quot;profile_directory&quot;: &quot;Default&quot;,
+      &quot;label&quot;: &quot;Marble default&quot;
+    },
+    &quot;daily-default&quot;: {
+      &quot;kind&quot;: &quot;system&quot;,
+      &quot;user_data_dir&quot;: &quot;&quot;,
+      &quot;profile_directory&quot;: &quot;Default&quot;,
+      &quot;label&quot;: &quot;Daily Chrome Default (attach-only on Chrome 136+)&quot;
+    },
+    &quot;daily-p1&quot;: {
+      &quot;kind&quot;: &quot;system&quot;,
+      &quot;user_data_dir&quot;: &quot;&quot;,
+      &quot;profile_directory&quot;: &quot;Profile 1&quot;,
+      &quot;label&quot;: &quot;Daily Chrome Profile 1 (attach-only on Chrome 136+)&quot;
+    }
+  }
+}
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Semantics</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>binary</code></td>
+<td>Empty = auto-discover.</td>
+</tr>
+<tr>
+<td><code>mode</code></td>
+<td><code>launch</code> (harness starts Chrome) or <code>attach</code> (connect to <code>attach_endpoint</code> or a Chrome already listening).</td>
+</tr>
+<tr>
+<td><code>headless</code></td>
+<td>Default <code>false</code>. Login handoff forces headful regardless.</td>
+</tr>
+<tr>
+<td><code>cdp_port</code></td>
+<td><code>0</code> = ephemeral loopback port. Non-zero must still bind <code>127.0.0.1</code> only.</td>
+</tr>
+<tr>
+<td><code>kind: managed</code></td>
+<td>Empty <code>user_data_dir</code> → <code>$MEMORY/browser/profiles/&lt;name&gt;</code>.</td>
+</tr>
+<tr>
+<td><code>kind: system</code></td>
+<td>Empty <code>user_data_dir</code> → platform default User Data dir; <code>profile_directory</code> is <code>Default</code> / <code>Profile 1</code> / …. Launch+CDP refused on Chrome 136+ (§1).</td>
+</tr>
+<tr>
+<td><code>signin_policy</code></td>
+<td><code>human_handoff</code> (only allowed value in v1).</td>
+</tr>
+<tr>
+<td><code>allowed_origins</code></td>
+<td>Empty = any <code>http(s)</code> URL. Non-empty = scheme+host allowlist; others error before navigate.</td>
+</tr>
+<tr>
+<td>Per-session override</td>
+<td>Session field <code>browser_profile</code> (and optional <code>headless</code>) may only pick a name already in <code>profiles</code>. Stored with the session, shown in session info.</td>
+</tr>
+</tbody>
+</table>
+<p><code>browser_configure</code> is <strong>operator Settings / <code>browser.json</code> only</strong>. The agent may <code>browser_profile</code> <code>action=list|status|select</code> among configured names. Creating a system-profile pointer or changing <code>cdp_bind</code> is operator-only.</p>
+<p>Settings → Browser fields: Enabled; binary (auto + discovered list + custom path); mode launch/attach; headless; CDP port (<code>0</code> = ephemeral); attach endpoint; default profile; profile table (name, kind, user-data-dir, profile-directory, label); allowed origins (one host per line); sign-in policy (read-only <code>human_handoff</code> in v1); <strong>Open profile for login</strong> (starts headful Chrome on the selected managed profile, no CDP required for the human step); <strong>Probe</strong> (<code>--version</code> + loopback <code>/json/version</code> if already listening). Save writes <code>browser.json</code> atomically, same as TTS Save (<code>settings.js:368</code>).</p>
+<p><code>main</code> resolves the path next to TTS (<code>cmd/marble-harness/main.go:138</code>) and constructs <code>browser.Manager</code> before tools are registered.</p>
+<h3 id="3-tool-surface-split-tools-shared-act-vocabulary">3. Tool surface — split tools, shared act vocabulary</h3>
+<p><strong>Pick split tools</strong>, matching the peer: <code>computer_browser_ensure|tabs|open|snapshot|act</code> already exist, and ADR-0022 fingerprints, click-class lock, eval-mutate, wait budget, and bot-wall detection are keyed by <strong>tool name</strong> (<code>thrash.go:164–180,292–306,444–470,579–587</code>). One mega-<code>browser</code> tool would force every rail to unpack <code>action</code> twice and would diverge from the peer path P2 is meant to unify. <code>watch</code> is action-dispatched because it is one lifecycle (<code>specs.go</code> / ADR-0041); browser work is five different verbs.</p>
+<table>
+<thead>
+<tr>
+<th>Tool</th>
+<th>Role</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>browser_ensure</code></td>
+<td>Resolve config, take the profile lock, launch or attach, return <code>{profile, binary, endpoint, headless, tabs}</code>. <code>force=true</code> restarts <strong>this</strong> debug Chrome only.</td>
+</tr>
+<tr>
+<td><code>browser_tabs</code></td>
+<td>List tabs (id, title, url).</td>
+</tr>
+<tr>
+<td><code>browser_open</code></td>
+<td>Navigate / new tab. Honours <code>allowed_origins</code>.</td>
+</tr>
+<tr>
+<td><code>browser_snapshot</code></td>
+<td>Accessibility / simplified DOM text for the active tab (LLM-cheap). Optional screenshot attachment via existing ADR-0019 staging.</td>
+</tr>
+<tr>
+<td><code>browser_act</code></td>
+<td>Same actions as peer: <code>click_button\|click_text\|open\|click\|type\|press\|eval\|wait\|set_input_files</code>. <code>open_gmail</code> / <code>search_gmail</code> stay peer-only.</td>
+</tr>
+<tr>
+<td><code>browser_profile</code></td>
+<td><code>list</code> / <code>status</code> / <code>select</code> (session override). No cookie dump.</td>
+</tr>
+<tr>
+<td><code>browser_handoff</code></td>
+<td>Login / human step. See §4.</td>
+</tr>
+</tbody>
+</table>
+<p>Specs go in <code>allSpecs()</code> via <code>spec()</code> (<code>specs.go:5,766</code>). Dispatch is new <code>case</code> arms in <code>Registry.executeObserved</code> (<code>registry.go:200,344–353</code>). <code>Registry</code> gains <code>Browser *browser.Manager</code>, wired from <code>main</code> like <code>Watch</code> (<code>registry.go:112</code>). System prompt (<code>internal/session/session.go:283–288</code>) gains one local-browser paragraph: prefer <code>browser_*</code> on the harness host; <code>computer_browser_*</code> remains the peer path; Google walls → <code>browser_handoff</code>.</p>
+<p><code>browser_act</code> description copies the peer steering (<code>specs.go:413</code>): prefer <code>click_button</code> for labelled buttons; <code>wait</code> uses <code>text=</code> / <code>target=</code> / <code>x=timeout_ms</code>; on <code>cdp timeout</code> / <code>not_found</code> / <code>ambiguous</code> / <code>bot_wall</code> stop CDP retries, snapshot or screenshot, or hand off.</p>
+<p>House-form specs (same <code>spec()</code> helper as the peer tools):</p>
+<pre><code class="language-go">spec(&quot;browser_ensure&quot;, &quot;Start or attach the local Chrome/Chromium for this session's profile &quot;+
+    &quot;(persistent --user-data-dir; cookies/logins survive). Call before other browser_* tools. &quot;+
+    &quot;force=true restarts only the Marble-managed debug Chrome, never the operator's daily browser. &quot;+
+    &quot;Google sign-in is a human step: if the profile is logged out, call browser_handoff.&quot;,
+    map[string]interface{}{
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;properties&quot;: map[string]interface{}{
+            &quot;force&quot;:   map[string]interface{}{&quot;type&quot;: &quot;boolean&quot;},
+            &quot;profile&quot;: map[string]interface{}{&quot;type&quot;: &quot;string&quot;, &quot;description&quot;: &quot;configured profile name; empty = session override or default_profile&quot;},
+        },
+    }),
+spec(&quot;browser_act&quot;, &quot;Local Chrome CDP. actions: click_button|click_text|open|click|type|press|eval|wait|set_input_files. &quot;+
+    &quot;Prefer click_button for labeled buttons; click_text for links/rows. wait: text=substring and/or target=CSS, x=timeout_ms. &quot;+
+    &quot;set_input_files: absolute workspace paths. On cdp timeout / not_found / ambiguous / bot_wall / auth_wall — STOP CDP retries; &quot;+
+    &quot;browser_snapshot, then browser_handoff if a human/Google/OTP step is needed. Never type a Google password.&quot;,
+    map[string]interface{}{
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;properties&quot;: map[string]interface{}{
+            &quot;action&quot;: map[string]interface{}{&quot;type&quot;: &quot;string&quot;, &quot;description&quot;: &quot;click_button|click_text|open|click|type|press|eval|wait|set_input_files&quot;},
+            &quot;target&quot;: map[string]interface{}{&quot;type&quot;: &quot;string&quot;},
+            &quot;text&quot;:   map[string]interface{}{&quot;type&quot;: &quot;string&quot;},
+            &quot;x&quot;:      map[string]interface{}{&quot;type&quot;: &quot;integer&quot;},
+            &quot;y&quot;:      map[string]interface{}{&quot;type&quot;: &quot;integer&quot;},
+        },
+        &quot;required&quot;: []string{&quot;action&quot;},
+    }),
+spec(&quot;browser_handoff&quot;, &quot;Ask the operator to finish a human browser step (Google login, passkey, 2FA, captcha) &quot;+
+    &quot;in the headful profile window. Default DENY after 10 minutes. Surfaces an Accept/Deny card and /confirm/{id}. &quot;+
+    &quot;Do not type credentials. Resume only after accepted=true and a follow-up snapshot shows the wall is gone.&quot;,
+    map[string]interface{}{
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;properties&quot;: map[string]interface{}{
+            &quot;prompt&quot;: map[string]interface{}{&quot;type&quot;: &quot;string&quot;},
+            &quot;reason&quot;: map[string]interface{}{&quot;type&quot;: &quot;string&quot;, &quot;description&quot;: &quot;google_login|passkey|2fa|captcha|other&quot;},
+        },
+        &quot;required&quot;: []string{&quot;prompt&quot;},
+    }),
+</code></pre>
+<p><code>browser_tabs</code>, <code>browser_open</code>, <code>browser_snapshot</code>, and <code>browser_profile</code> follow the same pattern as <code>specs.go:393–411</code>, minus <code>computer_id</code>.</p>
+<p><strong>Shared backend.</strong> Introduce <code>browser.Driver</code> with <code>Ensure</code>, <code>Tabs</code>, <code>Open</code>, <code>Snapshot</code>, <code>Act</code>. Local Chrome is the first implementation. Peer tools keep calling <code>peerCall</code>; P2 moves the <strong>action names, snapshot shape, bot-wall strings, and thrash classification</strong> onto that interface so local and peer do not drift. Do not require the peer binary to change in P0.</p>
+<p><strong>Thrash.</strong> Extend every <code>computer_browser_*</code> case in <code>internal/tools/thrash.go</code> to the local names: fingerprints (<code>:164–180</code>), <code>isComputerClickClass</code> (<code>:292–306</code>), eval-mutate (<code>:444–456</code>, <code>EvalMutateMax</code> default 5, <code>config.go:53,148</code>), wait streak (<code>:463–470,579–587</code>), fail-result strings including <code>bot_wall</code> (<code>:599–611</code>). <code>isComputerTool</code> today is <code>strings.HasPrefix(name, "computer_")</code> (<code>:275–277</code>); treat <code>browser_*</code> as the same escalate family so stuck local browsing raises the ADR-0022 lock and points at <code>browser_handoff</code> / confirm. Sleep-only shell already tells the model to use browser <code>wait</code> (<code>config.go:147</code>).</p>
+<p>When CDP fails locally there is no peer desktop. Fallback is <code>browser_snapshot</code>, an attached screenshot of the <strong>browser window</strong>, <code>browser_handoff</code>, or report — not <code>computer_screenshot</code>.</p>
+<h3 id="4-login-handoff-primitive">4. Login handoff primitive</h3>
+<p><code>browser_handoff</code> is the local analogue of <code>computer_confirm</code> (<code>specs.go:426–434</code>, <code>computer.go:738–827</code>, UI card + <code>/confirm/{id}</code> at <code>internal/api/server.go:92</code> and <code>internal/api/confirm_page.go:10</code>). Confirm today is peer-tied (<code>handleConfirmPage</code> requires <code>PeerHub</code>). Handoff <strong>must</strong> work with no peer: store pending confirms on the harness, reuse the Accept/Deny card and Tailscale-reachable <code>/confirm/{id}</code> link (<code>config.PublicURL</code>, <code>config.go:25–27</code>).</p>
+<p>Trigger: agent calls <code>browser_handoff</code>, <strong>or</strong> <code>browser_open</code> / <code>browser_act</code> / <code>browser_snapshot</code> detects a Google auth wall and returns <code>auth_wall</code> with a hint to call <code>browser_handoff</code> (same shape as today’s CDP-fail steer in <code>computer.go:678–705</code>).</p>
+<p>On handoff:</p>
+<ol>
+<li>Force the profile Chrome <strong>headful</strong> and raise the window (relaunch headful if the process was headless; same <code>--user-data-dir</code>).</li>
+<li>Surface Accept/Deny: prompt names the profile and the URL; risk <code>auth</code>. Default <strong>Deny</strong>. Timeout <strong>10 minutes</strong> (Google 2FA/passkey exceeds the 120 s <code>computer_confirm</code> default).</li>
+<li>Agent <strong>stops</strong> typing into the Google form. No password, OTP, or cookie values in tool args or results.</li>
+<li>Accept = operator finished the human step; harness snapshots and returns whether the wall is gone. Deny / timeout leaves the wall in place and tells the agent to stop.</li>
+</ol>
+<p>Pending handoff blocks other <code>browser_*</code> mutators the same way pending <code>computer_confirm</code> blocks <code>computer_*</code> (<code>thrash.go:350–364</code>).</p>
+<p>Auth-wall detector (local, no model): URL host <code>accounts.google.com</code> or path containing <code>/signin/</code>; snapshot/body contains <code>Couldn't sign you in</code>, <code>This browser or app may not be secure</code>, <code>signin/rejected</code>, <code>Verify it's you</code>, or a passkey/WebAuthn prompt. Bot-wall strings already used for the peer (<code>bot_wall</code>, <code>akam-sw</code>, <code>computer.go:698–701</code>) stay in force and do <strong>not</strong> start a Google handoff.</p>
+<p>Confirm plumbing for P1: a harness-owned pending-confirm map (id, session, prompt, risk, expiry) independent of <code>PeerHub</code>. <code>OnPeerConfirm</code> (<code>registry.go:89–91</code>) already notifies the session UI; reuse that callback with <code>"source":"browser_handoff"</code>. <code>handleConfirmPage</code> must resolve harness-owned ids when <code>PeerHub</code> is nil. Session JSON already has <code>Confirm</code> (<code>internal/session/session.go:23</code>).</p>
+<h3 id="5-security">5. Security</h3>
+<table>
+<thead>
+<tr>
+<th>Rule</th>
+<th>Detail</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>CDP bind</td>
+<td><code>127.0.0.1</code> / <code>::1</code> only. Refuse <code>0.0.0.0</code>, LAN, Tailscale. <code>attach_endpoint</code> must be loopback. Never publish the port in mpub, sinks, or tool results beyond <code>127.0.0.1:&lt;port&gt;</code>.</td>
+</tr>
+<tr>
+<td>Profile = secret</td>
+<td>Cookies, <code>Login Data</code>, localStorage dumps, <code>document.cookie</code>, and CDP <code>Network.getCookies</code> <strong>never</strong> appear in transcripts, tool results, logs, or <code>browser_profile</code> status. Status returns signed-in <strong>origins</strong> (host only) if cheap; otherwise <code>signed_in: unknown</code>. <code>Registry.Execute</code> already scrubs secrets (<code>registry.go:195</code>); add cookie/token patterns for browser results.</td>
+</tr>
+<tr>
+<td>Confirm gates</td>
+<td><code>browser_handoff</code>; <code>browser_ensure force=true</code>; navigating to a new origin when <code>allowed_origins</code> is empty <strong>and</strong> the act is destructive (submit payment, delete, send mail) — agent calls handoff/confirm first.</td>
+</tr>
+<tr>
+<td>Profile lock</td>
+<td>One Chrome process per resolved <code>user-data-dir</code> (Chrome’s own singleton). <code>browser.Manager</code> holds a lock file <code>$MEMORY/browser/locks/&lt;hash&gt;.lock</code>. Concurrent sessions <strong>share</strong> the process and <strong>queue</strong> CDP commands (depth 1 per profile, same idea as peer action queue). A second launch against a live dir attaches instead of starting a doomed child.</td>
+</tr>
+<tr>
+<td>Isolation</td>
+<td>Managed profiles live under <code>$MEMORY/browser/profiles/</code> with <code>0700</code>. System-profile attach is opt-in and labelled as inheriting the daily cookie jar.</td>
+</tr>
+<tr>
+<td>Origins</td>
+<td><code>file://</code>, <code>chrome://</code> (except the inspect setup hint), and non-allowlisted hosts are rejected when the allowlist is non-empty.</td>
+</tr>
+<tr>
+<td>Disable</td>
+<td><code>--browser-disable</code> hides tools and refuses Settings PUT.</td>
+</tr>
+</tbody>
+</table>
+<h3 id="6-process-model">6. Process model</h3>
+<p><code>internal/browser.Manager</code> owns discovery, launch (<code>exec.Command</code> with <code>--user-data-dir</code>, <code>--remote-debugging-port</code>, <code>--no-first-run</code>, <code>--no-default-browser-check</code>), attach (<code>GET http://127.0.0.1:&lt;port&gt;/json/version</code> → websocket), and shutdown. Prefer a Go CDP client already compatible with <code>gorilla/websocket</code> (<code>go.mod</code>); Playwright/Node is not a harness dependency. On harness SIGTERM, leave a <strong>managed</strong> Chrome running if the operator enabled “keep browser open”; otherwise close only processes this harness started. Never kill the operator’s daily Chrome.</p>
+<h3 id="7-relationship-to-what-already-exists">7. Relationship to what already exists</h3>
+<table>
+<thead>
+<tr>
+<th>Subsystem</th>
+<th>Relationship</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>web_fetch</code> (ADR-0012)</td>
+<td>Unchanged. Cookieless GET. Use <code>browser_*</code> when the page needs JS or a login.</td>
+</tr>
+<tr>
+<td>Peer <code>computer_browser_*</code></td>
+<td>Unchanged in P0. Bound peer → peer tools. No peer, or work is on the harness host → local <code>browser_*</code>. Prompt names both.</td>
+</tr>
+<tr>
+<td><code>computer_confirm</code></td>
+<td>Peer high-risk gate. Local login uses <code>browser_handoff</code> with the same card/<code>/confirm/{id}</code> UX.</td>
+</tr>
+<tr>
+<td>ADR-0022 thrash</td>
+<td>Local names join the computer escalate family. Sleep-shell hint (<code>thrash.go:332</code>) also names <code>browser_act action=wait</code>.</td>
+</tr>
+<tr>
+<td>MCP browser servers</td>
+<td>Optional extras. Native tools own profile config, locking, and secret redaction.</td>
+</tr>
+<tr>
+<td>Settings / <code>$MEMORY/*.json</code></td>
+<td>Same load/save/flag pattern as TTS, sinks, MCP.</td>
+</tr>
+<tr>
+<td><code>state export</code></td>
+<td><code>browser.json</code> yes; <code>$MEMORY/browser/profiles/</code> no.</td>
+</tr>
+</tbody>
+</table>
+<h3 id="8-testing">8. Testing</h3>
+<p><strong>Unit.</strong> Default-dir table refuses launch; managed dir under <code>$MEMORY/browser/profiles/x</code> is accepted; cookie/<code>Set-Cookie</code>/<code>document.cookie</code> fixtures are redacted; lock file grants one holder and a second <code>Ensure</code> attaches or returns <code>profile_busy</code>; <code>browser.json</code> missing → disabled; <code>--browser-disable</code> wins over <code>"enabled": true</code>; <code>allowed_origins</code> rejects a host before navigate.</p>
+<p><strong>Thrash.</strong> Existing <code>computer_browser_act</code> cases in <code>thrash_test.go</code> duplicated for <code>browser_act</code>: click-class lock, eval-mutate cap, wait streak, <code>bot_wall</code> fail streak.</p>
+<p><strong>Handoff.</strong> Fake confirm resolver: Accept resumes; Deny/timeout returns <code>accepted:false</code>; pending handoff blocks <code>browser_act</code>; <code>/confirm/{id}</code> works with <code>PeerHub == nil</code>.</p>
+<p><strong>Live (manual, P1).</strong> Operator signs into Google once in the managed headful profile; harness restart; <code>browser_open</code> Gmail; snapshot shows inbox, not an auth wall. Repeat with headless after login. Confirm a copied daily profile does <strong>not</strong> restore the daily Google session.</p>
+<h2 id="consequences">Consequences</h2>
+<ul>
+<li>Local turns can open Gmail/Docs/GitHub <strong>after</strong> a one-time human login in the Marble profile, without binding a peer.</li>
+<li>Daily Chrome cookies stay in the daily profile. The agent profile is a separate jar the operator fills on purpose.</li>
+<li>Headful Chrome on the harness host needs a display (the same class of constraint as a desktop peer). Headless works for already-authenticated non-Google pages; Google re-auth still needs a window.</li>
+<li>Tool list grows by seven names. Thrash tables grow in parallel. Prompt text must distinguish <code>browser_*</code> (local) from <code>computer_browser_*</code> (peer).</li>
+<li><code>$MEMORY/browser/</code> becomes secret material, same class as <code>$MEMORY/env</code>. Backups and <code>state export</code> must exclude profile dirs.</li>
+<li>Peer <code>computer_browser_ensure</code> copy that promises a cookie-preserving mirror should be revisited in the peer repo; this ADR does not change peer code in P0.</li>
+</ul>
+<p><strong>Risks</strong></p>
+<table>
+<thead>
+<tr>
+<th>Risk</th>
+<th>Mitigation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Operator points config at the real User Data dir and CDP silently fails (Chrome 136)</td>
+<td>Detect default dir; refuse launch; Settings explains attach-only vs managed profile.</td>
+</tr>
+<tr>
+<td>Agent tries to complete Google login</td>
+<td>Auth-wall detector + handoff; no credential args on any <code>browser_*</code> tool.</td>
+</tr>
+<tr>
+<td>Cookie exfil via <code>eval</code></td>
+<td><code>eval</code> cannot be used to return <code>document.cookie</code> / storage dumps; redact matches; eval-mutate cap.</td>
+</tr>
+<tr>
+<td>Two sessions fight one profile</td>
+<td>Lock + queue; <code>browser_ensure</code> reports <code>busy</code> with holder session id.</td>
+</tr>
+<tr>
+<td>Headless host with no DISPLAY</td>
+<td><code>browser_ensure</code> fails with a display hint; login handoff cannot proceed.</td>
+</tr>
+<tr>
+<td>Snap Chromium confinement</td>
+<td>Prefer distro/Google Chrome; document snap user-data paths.</td>
+</tr>
+<tr>
+<td>Attach to daily Chrome (P2)</td>
+<td>Per-connection Allow dialog; never the unattended default.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="implementation-plan">Implementation plan</h2>
+<p><strong>P0 — launch + attach + snapshot + act on a persistent profile</strong> — <strong>done</strong></p>
+<ul>
+<li><code>internal/browser</code> Manager, loopback CDP, managed profile dir, lock file.</li>
+<li><code>$MEMORY/browser.json</code> load, <code>--browser-config</code>, <code>--browser-disable</code>.</li>
+<li>Tools: <code>browser_ensure</code>, <code>browser_tabs</code>, <code>browser_open</code>, <code>browser_snapshot</code>, <code>browser_act</code>.</li>
+<li>Thrash wiring for the new names. Prompt paragraph.</li>
+<li>Tests: refuse default user-data-dir launch; cookie strings redacted; lock contention; act vocabulary table.</li>
+</ul>
+<p><strong>P1 — login handoff + Settings UI + profile picker</strong> — <strong>done</strong></p>
+<ul>
+<li><code>browser_handoff</code> + harness-only confirm cards (no PeerHub).</li>
+<li>Auth-wall detection on snapshot/open.</li>
+<li>Settings → Browser, <code>GET/PUT /api/settings/browser</code>, session profile override, <code>browser_profile</code>.</li>
+<li>Headful relaunch path. 10-minute handoff timeout.</li>
+</ul>
+<p><strong>P2 — parity and unified backend</strong> — <strong>done</strong></p>
+<ul>
+<li>Shared <code>browser.Driver</code> used by local tools; peer tools keep RPC but share snapshot/act schema and bot-wall strings.</li>
+<li><code>open_gmail</code> / <code>search_gmail</code> remain peer-only.</li>
+<li>Chrome 144 <code>chrome://inspect</code> attach to a running daily profile, consent required, labelled in Settings. Loopback <code>attach_endpoint</code>; refused CDP names inspect vs a managed profile. Attach-mode handoff raises the existing window and does not relaunch.</li>
+<li>Local snapshot still returns accessibility/DOM text; a dedicated window screenshot attachment was not required for the P2 driver/attach/peer-parity cut.</li>
+</ul>
+<p>P0 is useful without P1 for already-public pages and for profiles the operator signed into by launching Chrome themselves. P1 is required before claiming “can actually log in with a Google account.”</p>
+<h2 id="alternatives-considered">Alternatives considered</h2>
+<table>
+<thead>
+<tr>
+<th>Alternative</th>
+<th>Why not as the v1 design</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Stay peer-only (<code>computer_browser_*</code>)</td>
+<td>Requires a bound peer; harness-local <code>localhost</code> and this machine’s Chrome stay unreachable. Keep peer tools; add local ones.</td>
+</tr>
+<tr>
+<td>Playwright MCP</td>
+<td>Extra Node runtime; MCP hop; ephemeral contexts unless carefully given a user-data-dir. Cookie/login story still needs a persistent profile and human Google login.</td>
+</tr>
+<tr>
+<td>chrome-devtools-mcp</td>
+<td>Strong CDP coverage; still an MCP sidecar. <code>--autoConnect</code> needs Chrome 144 inspect + a click per WebSocket. Fine as a later attach backend, heavy as the only path.</td>
+</tr>
+<tr>
+<td>Puppeteer</td>
+<td>Same Node weight as Playwright; no durable Marble config/UI.</td>
+</tr>
+<tr>
+<td>Extension bridge / Playwright MCP extension mode</td>
+<td>Couples to an installed extension and the daily browser; update and permission churn; weaker process isolation.</td>
+</tr>
+<tr>
+<td>Chrome 144 <code>chrome://inspect</code> authorized debugging</td>
+<td>Best way to inherit the <strong>running daily</strong> profile, with explicit Allow. Consent per connection and “controlled by automated test software” banner make it a P2 attach mode, not the default unattended profile.</td>
+</tr>
+<tr>
+<td>Copy daily profile into <code>--user-data-dir</code></td>
+<td>Chrome 136+ encryption makes the copy fail to restore cookies. Rejected.</td>
+</tr>
+<tr>
+<td>Agent types Google password in headless Chrome</td>
+<td>Google blocks automated/embedded sign-in; stores secrets in the transcript. Rejected.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="open-questions">Open questions</h2>
+<ol>
+<li>Should P0 default <code>headless</code> be <code>false</code> (this ADR) even on a headless server, or refuse to enable until a display is present?</li>
+<li>Is a 10-minute handoff timeout right, or should Accept wait until the operator dismisses with no timer?</li>
+<li>May <code>kind: system</code> profiles exist in v1 config (launch refused, attach later), or should Settings hide them until P2?</li>
+<li>Keep managed Chrome alive across harness restart, or always stop processes the harness started?</li>
+<li>Empty <code>allowed_origins</code> (any https) vs a default allowlist of localhost + operator-edited hosts?</li>
+</ol>
+<h2 id="changelog">Changelog</h2>
+<table>
+<thead>
+<tr>
+<th>Date</th>
+<th>Note</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>2026-12-27</td>
+<td><strong>Proposed</strong> — first-class local Chrome/CDP tools; persistent non-default profile; human Google login handoff; <code>$MEMORY/browser.json</code> + Settings → Browser; split <code>browser_*</code> tools sharing peer act vocabulary and ADR-0022 rails; loopback CDP; P0–P2.</td>
+</tr>
+<tr>
+<td>2026-12-27</td>
+<td><strong>Accepted</strong> — P0, P1, and P2 implemented: shared <code>browser.Driver</code>, peer snapshot/act/auth-wall reuse, <code>chrome://inspect</code> attach, attach-mode handoff without relaunch.</td>
+</tr>
+</tbody>
+</table>
+    </article>
+  </main>
+  <footer class="doc-foot">Rendered from <code>0044-first-class-browser-tool.md</code> · <a href="index.html">all ADRs</a> · run <code>python3 adr/render_docs.py</code> to refresh</footer>
+</body>
+</html>

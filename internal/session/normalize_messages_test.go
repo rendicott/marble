@@ -113,6 +113,157 @@ func TestSanitizeIncompleteToolRound(t *testing.T) {
 	}
 }
 
+func TestSanitizePartialParallelRound(t *testing.T) {
+	// Session 0wjk29hb6x: parallel round, only c0 answered, then user "continue".
+	// Clearing every ToolCalls left the c0 tool row orphaned and DeepSeek 400'd.
+	in := []model.Message{
+		{Role: "user", Content: model.ContentFromText("go")},
+		{Role: "assistant", ToolCalls: []model.ToolCall{
+			{ID: "c0", Type: "function", Function: model.FunctionCall{Name: "shell_execute", Arguments: `{}`}},
+			{ID: "c1", Type: "function", Function: model.FunctionCall{Name: "shell_execute", Arguments: `{}`}},
+		}},
+		{Role: "tool", Content: model.ContentFromText("ok"), Name: "shell_execute", ToolCallID: "c0"},
+		{Role: "user", Content: model.ContentFromText("continue")},
+	}
+	out := sanitizeToolCallHistory(in)
+	if len(out) != 4 {
+		t.Fatalf("len=%d roles=%v", len(out), roles(out))
+	}
+	if out[1].Role != "assistant" {
+		t.Fatalf("assistant lost: %v", roles(out))
+	}
+	if len(out[1].ToolCalls) != 1 || out[1].ToolCalls[0].ID != "c0" {
+		t.Fatalf("want only c0 kept, got %+v", out[1].ToolCalls)
+	}
+	if out[2].Role != "tool" || out[2].ToolCallID != "c0" {
+		t.Fatalf("c0 tool row not kept: %+v", out[2])
+	}
+	note := out[1].Content.PlainText()
+	if !strings.Contains(note, "c1") {
+		t.Fatalf("note should mention dropped c1: %q", note)
+	}
+	assertToolCallInvariant(t, out)
+}
+
+func TestSanitizeToolCallInvariant(t *testing.T) {
+	call := func(id, name string) model.ToolCall {
+		return model.ToolCall{ID: id, Type: "function", Function: model.FunctionCall{Name: name, Arguments: `{}`}}
+	}
+	tool := func(id, name, body string) model.Message {
+		return model.Message{Role: "tool", Content: model.ContentFromText(body), Name: name, ToolCallID: id}
+	}
+	asst := func(calls ...model.ToolCall) model.Message {
+		return model.Message{Role: "assistant", ToolCalls: calls}
+	}
+	user := func(s string) model.Message {
+		return model.Message{Role: "user", Content: model.ContentFromText(s)}
+	}
+
+	cases := []struct {
+		name string
+		in   []model.Message
+	}{
+		{
+			name: "all answered",
+			in: []model.Message{
+				user("go"),
+				asst(call("c0", "shell_execute"), call("c1", "shell_execute")),
+				tool("c0", "shell_execute", "a"),
+				tool("c1", "shell_execute", "b"),
+				user("next"),
+			},
+		},
+		{
+			name: "none answered",
+			in: []model.Message{
+				user("go"),
+				asst(call("c0", "shell_execute"), call("c1", "shell_execute")),
+				user("continue"),
+			},
+		},
+		{
+			name: "partial",
+			in: []model.Message{
+				user("go"),
+				asst(call("c0", "shell_execute"), call("c1", "shell_execute")),
+				tool("c0", "shell_execute", "ok"),
+				user("continue"),
+			},
+		},
+		{
+			name: "duplicate ids",
+			in: []model.Message{
+				user("go"),
+				asst(call("c0", "shell_execute"), call("c0", "shell_execute")),
+				tool("c0", "shell_execute", "ok"),
+				user("continue"),
+			},
+		},
+		{
+			name: "empty ids",
+			in: []model.Message{
+				user("go"),
+				asst(call("", "shell_execute"), call("c1", "file_read")),
+				tool("c1", "file_read", "ok"),
+				user("continue"),
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := sanitizeToolCallHistory(tc.in)
+			assertToolCallInvariant(t, out)
+		})
+	}
+}
+
+func assertToolCallInvariant(t *testing.T, msgs []model.Message) {
+	t.Helper()
+	for i, m := range msgs {
+		if m.Role == "tool" {
+			id := strings.TrimSpace(m.ToolCallID)
+			if id == "" {
+				t.Fatalf("tool at %d has empty id", i)
+			}
+			ok := false
+			for j := i - 1; j >= 0; j-- {
+				if msgs[j].Role == "assistant" {
+					for _, tc := range msgs[j].ToolCalls {
+						if tc.ID == id {
+							ok = true
+						}
+					}
+					break
+				}
+				if msgs[j].Role != "tool" {
+					break
+				}
+			}
+			if !ok {
+				t.Fatalf("orphan tool %s at %d roles=%v", id, i, roles(msgs))
+			}
+		}
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			need := map[string]int{}
+			for _, tc := range m.ToolCalls {
+				id := strings.TrimSpace(tc.ID)
+				if id == "" {
+					t.Fatalf("assistant at %d kept empty tool_call id", i)
+				}
+				need[id]++
+			}
+			for j := i + 1; j < len(msgs) && msgs[j].Role == "tool"; j++ {
+				need[msgs[j].ToolCallID]--
+			}
+			for id, n := range need {
+				if n != 0 {
+					t.Fatalf("assistant at %d tool_call %s unmatched (delta %d)", i, id, n)
+				}
+			}
+		}
+	}
+}
+
 func roles(msgs []model.Message) []string {
 	var r []string
 	for _, m := range msgs {

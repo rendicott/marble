@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/rendicott/marble/internal/auth"
+	"github.com/rendicott/marble/internal/browser"
 	"github.com/rendicott/marble/internal/clerk"
 	"github.com/rendicott/marble/internal/config"
 	"github.com/rendicott/marble/internal/cron"
@@ -40,6 +41,7 @@ type Server struct {
 	WS       *workspacefs.FS
 	MCP      *mcp.Manager
 	TTS      *tts.Manager
+	Browser  *browser.Manager
 	Sinks    *sink.Manager
 	Policy   *shellpolicy.Policy
 	Tools    *tools.Registry

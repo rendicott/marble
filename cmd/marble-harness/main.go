@@ -20,6 +20,7 @@ import (
 	"github.com/rendicott/marble/internal/api"
 	"github.com/rendicott/marble/internal/auth"
 	"github.com/rendicott/marble/internal/bgtask"
+	"github.com/rendicott/marble/internal/browser"
 	"github.com/rendicott/marble/internal/clerk"
 	"github.com/rendicott/marble/internal/config"
 	"github.com/rendicott/marble/internal/continuation"
@@ -172,6 +173,25 @@ func main() {
 		log.Printf("sinks: off (enable via %s)", sinksPath)
 	}
 	sinkMgr := sink.NewManager(sinksCfg, sinksPath, cfg.Workspace)
+
+	// Local browser (ADR-0044) — optional; off when browser.json missing
+	browserPath := browser.ResolveConfigPath(cfg.BrowserConfig, cfg.Memory)
+	browserCfg, err := browser.Load(browserPath)
+	if err != nil {
+		log.Printf("WARNING: browser config %s: %v (browser disabled)", browserPath, err)
+		browserCfg = browser.DefaultConfig()
+	}
+	browserCfg = browser.ApplyDisable(browserCfg, cfg.BrowserDisable)
+	if cfg.BrowserDisable {
+		log.Printf("browser: DISABLED (--browser-disable)")
+	} else if browserCfg.Enabled {
+		log.Printf("browser: enabled mode=%s config=%s", browserCfg.Mode, browserPath)
+	} else {
+		log.Printf("browser: off (enable via %s)", browserPath)
+	}
+	browserMgr := browser.NewManager(cfg.Memory, browserCfg)
+	browserMgr.Disabled = cfg.BrowserDisable
+	browserMgr.SetConfigPath(browserPath)
 
 	mpubStore, err := mpub.New(cfg.Memory)
 	if err != nil {
@@ -633,6 +653,7 @@ func main() {
 	}
 	watchMgr.Notify = notifyPending
 	toolReg.Watch = watchMgr
+	toolReg.Browser = browserMgr
 
 	// ADR-0015 cron: durable schedules → inject prompt + start turn
 	var modelOK atomicBool
@@ -779,6 +800,16 @@ func main() {
 	toolReg.SetSessionComputerID = func(sessionID, computerID string) error {
 		return reg.SetComputerID(sessionID, computerID)
 	}
+	toolReg.GetSessionBrowserProfile = func(sessionID string) (string, error) {
+		return reg.GetBrowserProfile(sessionID)
+	}
+	toolReg.SetSessionBrowserProfile = func(sessionID, profile string) error {
+		if profile != "" && browserMgr != nil && !browserMgr.HasProfile(profile) {
+			return fmt.Errorf("unknown browser profile %q", profile)
+		}
+		return reg.SetBrowserProfile(sessionID, profile)
+	}
+	toolReg.Confirms = tools.NewConfirmStore()
 	toolReg.SetLastPeerAction = func(sessionID, summary string) {
 		reg.SetLastPeerAction(sessionID, summary)
 	}
@@ -802,6 +833,7 @@ func main() {
 	srv := api.New(cfg, client, reg, daemon, wsfs)
 	srv.MCP = mcpMgr
 	srv.TTS = ttsMgr
+	srv.Browser = browserMgr
 	srv.Sinks = sinkMgr
 	srv.Policy = policy
 	srv.Tools = toolReg
@@ -822,16 +854,17 @@ func main() {
 		return srv.PublicOrigin(nil)
 	}
 	toolReg.ListPendingConfirms = func(sessionID string) []map[string]interface{} {
-		if peerHub == nil {
-			return nil
+		out := make([]map[string]interface{}, 0)
+		if peerHub != nil {
+			for _, p := range peerHub.ListConfirms(sessionID) {
+				out = append(out, map[string]interface{}{
+					"id": p.ID, "session_id": p.SessionID, "computer_id": p.ComputerID,
+					"prompt": p.Prompt, "risk": p.Risk, "url": p.URL, "expired": p.Expired,
+				})
+			}
 		}
-		list := peerHub.ListConfirms(sessionID)
-		out := make([]map[string]interface{}, 0, len(list))
-		for _, p := range list {
-			out = append(out, map[string]interface{}{
-				"id": p.ID, "session_id": p.SessionID, "computer_id": p.ComputerID,
-				"prompt": p.Prompt, "risk": p.Risk, "url": p.URL, "expired": p.Expired,
-			})
+		if toolReg.Confirms != nil {
+			out = append(out, toolReg.Confirms.ListPendingMaps(sessionID)...)
 		}
 		return out
 	}

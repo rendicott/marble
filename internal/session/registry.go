@@ -92,6 +92,40 @@ func (r *Registry) SetComputerID(sessionID, computerID string) error {
 	return r.PersistSession(s)
 }
 
+// GetBrowserProfile returns the session's local browser profile override.
+func (r *Registry) GetBrowserProfile(sessionID string) (string, error) {
+	if s, ok := r.Get(sessionID); ok {
+		s.mu.Lock()
+		p := s.BrowserProfile
+		s.mu.Unlock()
+		if p != "" {
+			return p, nil
+		}
+	}
+	if r.sqldb == nil {
+		return "", nil
+	}
+	return r.sqldb.GetSessionBrowserProfile(sessionID)
+}
+
+// SetBrowserProfile stores a configured profile name on the session (ADR-0044).
+func (r *Registry) SetBrowserProfile(sessionID, profile string) error {
+	if r.sqldb != nil && r.sqldb.Writable() {
+		if err := r.sqldb.SetSessionBrowserProfile(sessionID, profile); err != nil {
+			return err
+		}
+	}
+	s, err := r.EnsureLoaded(sessionID)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.BrowserProfile = profile
+	s.dirty = true
+	s.mu.Unlock()
+	return r.PersistSession(s)
+}
+
 // SetLastPeerAction records the latest computer_* blurb on a loaded session (session info).
 func (r *Registry) SetLastPeerAction(sessionID, summary string) {
 	if r == nil || sessionID == "" {
@@ -321,6 +355,9 @@ func (r *Registry) ensureLoaded(id string, coldTrim bool) (*Session, error) {
 	if r.sqldb != nil && r.sqldb.Writable() {
 		if cid, err := r.sqldb.GetSessionComputerID(id); err == nil {
 			s.ComputerID = cid
+		}
+		if bp, err := r.sqldb.GetSessionBrowserProfile(id); err == nil {
+			s.BrowserProfile = bp
 		}
 	}
 	r.mu.Lock()

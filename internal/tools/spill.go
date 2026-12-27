@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/rendicott/marble/internal/browser"
 	"github.com/rendicott/marble/internal/config"
 )
 
@@ -45,6 +46,7 @@ var spillSeq atomic.Uint64
 // model is actually shown.
 func (r *Registry) clampResult(tool, s string) string {
 	s = config.ScrubSecrets(s)
+	s = browser.ScrubResult(s)
 	max := r.MaxResultChars
 	if max <= 0 {
 		max = 32000

@@ -13,6 +13,7 @@ import (
 
 	"github.com/rendicott/marble/internal/agentproc"
 	"github.com/rendicott/marble/internal/bgtask"
+	"github.com/rendicott/marble/internal/browser"
 	"github.com/rendicott/marble/internal/config"
 	"github.com/rendicott/marble/internal/continuation"
 	"github.com/rendicott/marble/internal/cron"
@@ -105,13 +106,14 @@ type Registry struct {
 	Addr           string // --addr for mpub public URLs
 	MaxResultChars int
 
-	Policy *shellpolicy.Policy
-	BG     *bgtask.Manager
-	Cont   *continuation.Manager
-	Cron   *cron.Manager
-	Watch  *watch.Manager
-	MCP    *mcp.Manager
-	Agents *agentproc.Manager
+	Policy  *shellpolicy.Policy
+	BG      *bgtask.Manager
+	Cont    *continuation.Manager
+	Cron    *cron.Manager
+	Watch   *watch.Manager
+	Browser *browser.Manager
+	MCP     *mcp.Manager
+	Agents  *agentproc.Manager
 
 	// SinksExec is manage_sinks (ADR-0028). Wired from main to sink.Manager.ManageTool.
 	SinksExec func(ctx context.Context, argsJSON, sessionID string) (string, error)
@@ -156,6 +158,13 @@ type Registry struct {
 	PublicBaseURL func() string
 	// ListPendingConfirms returns open computer_confirm cards (for soft gates / UI).
 	ListPendingConfirms func(sessionID string) []map[string]interface{}
+	// Confirms is the harness-owned pending-confirm map (browser_handoff; PeerHub may be nil).
+	Confirms *ConfirmStore
+	// GetSessionBrowserProfile / SetSessionBrowserProfile persist the per-session profile override.
+	GetSessionBrowserProfile func(sessionID string) (string, error)
+	SetSessionBrowserProfile func(sessionID, profile string) error
+	// HandoffTimeout overrides the 10-minute browser_handoff clock (tests).
+	HandoffTimeout time.Duration
 
 	// Thrash is ADR-0022 anti-repeat / escalate / sleep-block policy (set from CLI).
 	Thrash    ThrashPolicy
@@ -175,8 +184,22 @@ type Registry struct {
 // Specs returns OpenAI tool definitions for built-ins + MCP (ADR-0005/0006).
 func (r *Registry) Specs() []model.ToolSpec {
 	out := allSpecs()
-	if r.MCP != nil {
+	if r == nil || r.Browser == nil || !r.Browser.Enabled() {
+		out = filterBrowserSpecs(out)
+	}
+	if r != nil && r.MCP != nil {
 		out = append(out, r.MCP.Specs()...)
+	}
+	return out
+}
+
+func filterBrowserSpecs(in []model.ToolSpec) []model.ToolSpec {
+	out := make([]model.ToolSpec, 0, len(in))
+	for _, s := range in {
+		if strings.HasPrefix(s.Function.Name, "browser_") {
+			continue
+		}
+		out = append(out, s)
 	}
 	return out
 }
@@ -194,6 +217,7 @@ func (r *Registry) Execute(name, argsJSON string, tc *TurnContext) string {
 func (r *Registry) ExecuteObserved(name, argsJSON string, tc *TurnContext) ObservedTool {
 	obs := r.executeObserved(name, argsJSON, tc)
 	obs.Text = config.ScrubSecrets(obs.Text)
+	obs.Text = browser.ScrubResult(obs.Text)
 	return obs
 }
 
@@ -351,6 +375,20 @@ func (r *Registry) executeObserved(name, argsJSON string, tc *TurnContext) Obser
 		out, err = r.computerBrowser(argsJSON, tc, "browser_snapshot")
 	case "computer_browser_act":
 		out, err = r.computerBrowser(argsJSON, tc, "browser_act")
+	case "browser_ensure":
+		out, err = r.browserEnsure(argsJSON, tc)
+	case "browser_tabs":
+		out, err = r.browserTabs(argsJSON, tc)
+	case "browser_open":
+		out, err = r.browserOpen(argsJSON, tc)
+	case "browser_snapshot":
+		out, err = r.browserSnapshot(argsJSON, tc)
+	case "browser_act":
+		out, err = r.browserAct(argsJSON, tc)
+	case "browser_profile":
+		out, err = r.browserProfile(argsJSON, tc)
+	case "browser_handoff":
+		out, err = r.browserHandoff(argsJSON, tc)
 	case "computer_confirm":
 		out, err = r.computerConfirm(argsJSON, tc)
 	case "computer_stop":
@@ -367,7 +405,7 @@ func (r *Registry) executeObserved(name, argsJSON string, tc *TurnContext) Obser
 		return ObservedTool{Text: r.noteRepeat(name, argsJSON, msg, tc), Summary: summary, Err: err}
 	}
 	// Eval mutate soft warning (under hard limit)
-	if name == "computer_browser_act" {
+	if name == "computer_browser_act" || name == "browser_act" {
 		r.ensureThrashPolicy()
 		if w := EvalMutateWarning(argsJSON, tc.Thrash, r.Thrash.EvalMutateMax); w != "" {
 			out = out + w

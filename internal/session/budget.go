@@ -60,6 +60,8 @@ func normalizeOutboundChatMessages(msgs []model.Message) []model.Message {
 //   - Collapses incomplete tool rounds (assistant tool_calls without results, or
 //     tool_calls that lost provider extra_content after reload) into plain text so
 //     Gemini does not 400 on empty function_response.name / missing thought_signature
+//   - On a partial parallel round, keeps answered tool_calls and drops only the
+//     unanswered ones so already-emitted tool rows stay paired (session 0wjk29hb6x)
 func sanitizeToolCallHistory(msgs []model.Message) []model.Message {
 	if len(msgs) == 0 {
 		return msgs
@@ -85,8 +87,30 @@ func sanitizeToolCallHistory(msgs []model.Message) []model.Message {
 			var names []string
 			for _, id := range openOrder {
 				if p, ok := open[id]; ok {
-					names = append(names, p.name)
+					label := p.name
+					if label == "" {
+						label = id
+					} else {
+						label = label + " (" + id + ")"
+					}
+					names = append(names, label)
 				}
+			}
+			var kept []model.ToolCall
+			for _, tc := range out[i].ToolCalls {
+				id := strings.TrimSpace(tc.ID)
+				if id == "" {
+					name := strings.TrimSpace(tc.Function.Name)
+					if name == "" {
+						name = "tool"
+					}
+					names = append(names, name)
+					continue
+				}
+				if _, unanswered := open[id]; unanswered {
+					continue
+				}
+				kept = append(kept, tc)
 			}
 			note := "[prior tool calls not fully restored in history: " + strings.Join(names, ", ") + "]"
 			txt := strings.TrimSpace(out[i].Content.PlainText())
@@ -96,7 +120,11 @@ func sanitizeToolCallHistory(msgs []model.Message) []model.Message {
 				txt = note
 			}
 			out[i].Content = model.ContentFromText(txt)
-			out[i].ToolCalls = nil
+			if len(kept) == 0 {
+				out[i].ToolCalls = nil
+			} else {
+				out[i].ToolCalls = kept
+			}
 			break
 		}
 		open = map[string]pendingCall{}
@@ -171,7 +199,110 @@ func sanitizeToolCallHistory(msgs []model.Message) []model.Message {
 		}
 	}
 	flushIncomplete()
+	return enforceToolCallPairs(out)
+}
+
+// enforceToolCallPairs is the last sweep after sanitizeToolCallHistory.
+// Invariant: every role=tool row is immediately preceded by an assistant
+// whose ToolCalls include that ToolCallID (or by another tool row of the
+// same round), and every remaining ToolCalls entry has a matching tool row
+// after it. A surviving orphan tool is demoted to a user note so a later
+// send cannot 400 the session (session 0wjk29hb6x).
+func enforceToolCallPairs(msgs []model.Message) []model.Message {
+	if len(msgs) == 0 {
+		return msgs
+	}
+	out := make([]model.Message, 0, len(msgs))
+	i := 0
+	for i < len(msgs) {
+		m := msgs[i]
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			j := i + 1
+			var tools []model.Message
+			for j < len(msgs) && msgs[j].Role == "tool" {
+				tools = append(tools, msgs[j])
+				j++
+			}
+			used := make([]bool, len(tools))
+			var kept []model.ToolCall
+			var dropped []string
+			for _, tc := range m.ToolCalls {
+				id := strings.TrimSpace(tc.ID)
+				matched := -1
+				if id != "" {
+					for k, t := range tools {
+						if used[k] {
+							continue
+						}
+						if strings.TrimSpace(t.ToolCallID) == id {
+							matched = k
+							break
+						}
+					}
+				}
+				if matched >= 0 {
+					used[matched] = true
+					kept = append(kept, tc)
+					continue
+				}
+				name := strings.TrimSpace(tc.Function.Name)
+				if name == "" {
+					name = "tool"
+				}
+				if id != "" {
+					name = name + " (" + id + ")"
+				}
+				dropped = append(dropped, name)
+			}
+			if len(dropped) > 0 {
+				note := "[prior tool calls not fully restored in history: " + strings.Join(dropped, ", ") + "]"
+				txt := strings.TrimSpace(m.Content.PlainText())
+				if !strings.Contains(txt, "[prior tool calls not fully restored in history:") {
+					if txt != "" {
+						txt = txt + "\n" + note
+					} else {
+						txt = note
+					}
+					m.Content = model.ContentFromText(txt)
+				}
+			}
+			if len(kept) == 0 {
+				m.ToolCalls = nil
+			} else {
+				m.ToolCalls = kept
+			}
+			out = append(out, m)
+			for k, t := range tools {
+				if used[k] && len(kept) > 0 {
+					out = append(out, t)
+					continue
+				}
+				out = append(out, demoteOrphanTool(t))
+			}
+			i = j
+			continue
+		}
+		if m.Role == "tool" {
+			out = append(out, demoteOrphanTool(m))
+			i++
+			continue
+		}
+		out = append(out, m)
+		i++
+	}
 	return out
+}
+
+func demoteOrphanTool(m model.Message) model.Message {
+	name := strings.TrimSpace(m.Name)
+	if name == "" {
+		name = "tool"
+	}
+	txt := strings.TrimSpace(m.Content.PlainText())
+	return model.Message{
+		Role:    "user",
+		Content: model.ContentFromText("[prior " + name + " result]\n" + txt),
+	}
 }
 
 // trimHistory returns a deep-enough copy of messages that fits within budget tokens.

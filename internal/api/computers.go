@@ -475,9 +475,9 @@ func (s *Server) computerRPC(w http.ResponseWriter, r *http.Request, id string) 
 		return
 	}
 	out := map[string]interface{}{
-		"ok":   res.OK,
-		"text": res.Text,
-		"meta": res.Meta,
+		"ok":    res.OK,
+		"text":  res.Text,
+		"meta":  res.Meta,
 		"error": res.Error,
 	}
 	if actionID != "" {
@@ -496,22 +496,24 @@ func (s *Server) computerRPC(w http.ResponseWriter, r *http.Request, id string) 
 // listConfirms returns peer computer_confirm actions waiting for human Accept/Deny.
 // Optional query session_id= filters to one chat session.
 func (s *Server) listConfirms(w http.ResponseWriter, r *http.Request) {
-	if s.PeerHub == nil {
-		writeJSON(w, http.StatusOK, map[string]interface{}{"confirms": []interface{}{}})
-		return
-	}
 	sid := strings.TrimSpace(r.URL.Query().Get("session_id"))
-	list := s.PeerHub.ListConfirms(sid)
-	writeJSON(w, http.StatusOK, map[string]interface{}{"confirms": list})
+	out := make([]interface{}, 0)
+	if s.PeerHub != nil {
+		for _, p := range s.PeerHub.ListConfirms(sid) {
+			out = append(out, p)
+		}
+	}
+	if store := s.harnessConfirms(); store != nil {
+		for _, p := range store.List(sid) {
+			out = append(out, p)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"confirms": out})
 }
 
 // resolveConfirm Accept/Deny a pending computer_confirm from the Marble harness UI.
 // Body: {"accept": true|false}
 func (s *Server) resolveConfirm(w http.ResponseWriter, r *http.Request, id string) {
-	if s.PeerHub == nil {
-		http.Error(w, "no hub", http.StatusServiceUnavailable)
-		return
-	}
 	id = strings.TrimSpace(id)
 	if id == "" {
 		http.Error(w, "missing confirm id", http.StatusBadRequest)
@@ -534,7 +536,7 @@ func (s *Server) resolveConfirm(w http.ResponseWriter, r *http.Request, id strin
 		http.Error(w, `need {"accept":true|false}`, http.StatusBadRequest)
 		return
 	}
-	if err := s.PeerHub.ResolveConfirmFromHarness(id, accept); err != nil {
+	if err := s.resolveConfirmID(id, accept); err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
@@ -573,4 +575,3 @@ func (s *Server) handleSessionComputer(w http.ResponseWriter, r *http.Request, s
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"computer_id": id})
 }
-

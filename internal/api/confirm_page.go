@@ -5,10 +5,13 @@ import (
 	"html"
 	"net/http"
 	"strings"
+
+	"github.com/rendicott/marble/internal/tools"
 )
 
 // handleConfirmPage serves GET/POST /confirm/{id} — Tailscale-reachable Accept/Deny.
 // Prefer this over peer loopback mini-UI links in notifications.
+// Harness-owned confirms (browser_handoff) resolve even when PeerHub is nil.
 func (s *Server) handleConfirmPage(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/confirm/")
 	path = strings.Trim(path, "/")
@@ -23,11 +26,7 @@ func (s *Server) handleConfirmPage(w http.ResponseWriter, r *http.Request) {
 		s.renderConfirmPage(w, r, id, "")
 	case http.MethodPost:
 		accept := r.FormValue("accept") == "1" || r.FormValue("accept") == "true"
-		if s.PeerHub == nil {
-			s.renderConfirmPage(w, r, id, "Peer hub unavailable")
-			return
-		}
-		if err := s.PeerHub.ResolveConfirmFromHarness(id, accept); err != nil {
+		if err := s.resolveConfirmID(id, accept); err != nil {
 			s.renderConfirmPage(w, r, id, err.Error())
 			return
 		}
@@ -49,6 +48,33 @@ func (s *Server) handleConfirmPage(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) resolveConfirmID(id string, accept bool) error {
+	if s.PeerHub != nil {
+		if p := s.PeerHub.GetConfirm(id); p != nil {
+			return s.PeerHub.ResolveConfirmFromHarness(id, accept)
+		}
+	}
+	if store := s.harnessConfirms(); store != nil {
+		if store.Get(id) != nil {
+			return store.Resolve(id, accept)
+		}
+	}
+	if s.PeerHub == nil && s.harnessConfirms() == nil {
+		return fmt.Errorf("no pending confirmations")
+	}
+	return fmt.Errorf("unknown confirm id %q (already dismissed?)", id)
+}
+
+func (s *Server) harnessConfirms() *tools.ConfirmStore {
+	if s == nil || s.Tools == nil {
+		return nil
+	}
+	if s.Tools.Confirms == nil {
+		s.Tools.Confirms = tools.NewConfirmStore()
+	}
+	return s.Tools.Confirms
+}
+
 func (s *Server) renderConfirmPage(w http.ResponseWriter, r *http.Request, id, errMsg string) {
 	var prompt, risk, computer, session string
 	expired := false
@@ -61,6 +87,20 @@ func (s *Server) renderConfirmPage(w http.ResponseWriter, r *http.Request, id, e
 				session = p.SessionID
 				expired = p.Expired
 				break
+			}
+		}
+	}
+	if prompt == "" {
+		if store := s.harnessConfirms(); store != nil {
+			if p := store.Get(id); p != nil {
+				prompt = p.Prompt
+				risk = p.Risk
+				computer = p.Source
+				if computer == "" {
+					computer = "harness"
+				}
+				session = p.SessionID
+				expired = p.Expired
 			}
 		}
 	}
@@ -93,7 +133,7 @@ a{color:#93c5fd}
     <button class="accept" name="accept" value="1" type="submit">Accept</button>
     <button class="deny" name="accept" value="0" type="submit">Deny / Dismiss</button>
   </form>
-  <p class="warn" style="margin-top:0.85rem">Deny also clears a stale card if the peer already timed out. Prefer this page over peer loopback links (127.0.0.1) when using Tailscale.</p>
+  <p class="warn" style="margin-top:0.85rem">Deny also clears a stale card if the waiter already timed out. Prefer this page over peer loopback links (127.0.0.1) when using Tailscale.</p>
 </div>
 %s
 <p style="margin-top:1.25rem"><a href="/">← Marble</a>%s</p>
@@ -102,7 +142,7 @@ a{color:#93c5fd}
 		html.EscapeString(risk),
 		map[bool]string{true: " · expired/stale", false: ""}[expired],
 		html.EscapeString(prompt),
-		map[bool]string{true: `<p class="warn">This confirm has expired on the peer (default deny). You can still Dismiss to clear it from Marble.</p>`, false: ""}[expired],
+		map[bool]string{true: `<p class="warn">This confirm has expired (default deny). You can still Dismiss to clear it from Marble.</p>`, false: ""}[expired],
 		map[bool]string{true: `<p class="err">` + html.EscapeString(errMsg) + `</p>`, false: ""}[errMsg != ""],
 		map[bool]string{true: ` · <a href="/?session=` + html.EscapeString(session) + `">Open session</a>`, false: ""}[session != ""],
 	)

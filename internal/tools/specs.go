@@ -423,6 +423,68 @@ func allSpecs() []model.ToolSpec {
 				},
 				"required": []string{"action"},
 			}),
+		// Local browser (ADR-0044 P0) — harness-host Chrome, distinct from peer computer_browser_*
+		spec("browser_ensure", "Start or attach the local Chrome/Chromium for this session's profile "+
+			"(persistent --user-data-dir; cookies/logins survive). Call before other browser_* tools. "+
+			"force=true restarts only the Marble-managed debug Chrome, never the operator's daily browser. "+
+			"Google sign-in is a human step: if the profile is logged out, stop and ask the operator to sign in in the headful window.",
+			map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"force":   map[string]interface{}{"type": "boolean"},
+					"profile": map[string]interface{}{"type": "string", "description": "configured profile name; empty = session override or default_profile"},
+				},
+			}),
+		spec("browser_tabs", "List local browser tabs (id, title, url) via CDP.",
+			map[string]interface{}{"type": "object", "properties": map[string]interface{}{}}),
+		spec("browser_open", "Open a URL in the local Chrome profile. Honours allowed_origins.",
+			map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"url":     map[string]interface{}{"type": "string"},
+					"new_tab": map[string]interface{}{"type": "boolean"},
+				},
+				"required": []string{"url"},
+			}),
+		spec("browser_snapshot", "Page text snapshot of the active local tab (CDP). If result has snapshot error, cdp timeout, bot_wall/akam-sw, auth_wall, or empty text: stop CDP retries; snapshot again, browser_handoff on a Google/human wall, or report. Do not use computer_screenshot for the local browser.",
+			map[string]interface{}{"type": "object", "properties": map[string]interface{}{}}),
+		spec("browser_profile", "List, inspect, or select a configured local browser profile. "+
+			"action=list|status|select. The agent cannot invent paths — names must already be in browser.json. "+
+			"status returns signed-in origins (host only), never cookie values.",
+			map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"action":  map[string]interface{}{"type": "string", "description": "list|status|select"},
+					"profile": map[string]interface{}{"type": "string", "description": "configured profile name (required for select)"},
+				},
+				"required": []string{"action"},
+			}),
+		spec("browser_handoff", "Ask the operator to finish a human browser step (Google login, passkey, 2FA, captcha) "+
+			"in the headful profile window. Default DENY after 10 minutes. Surfaces an Accept/Deny card and /confirm/{id}. "+
+			"Do not type credentials. Resume only after accepted=true and a follow-up snapshot shows the wall is gone.",
+			map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"prompt": map[string]interface{}{"type": "string"},
+					"reason": map[string]interface{}{"type": "string", "description": "google_login|passkey|2fa|captcha|other"},
+				},
+				"required": []string{"prompt"},
+			}),
+		spec("browser_act", "Local Chrome CDP. actions: click_button|click_text|open|click|type|press|eval|wait|set_input_files. "+
+			"Prefer click_button for labeled buttons; click_text for links/rows. wait: text=substring and/or target=CSS, x=timeout_ms. "+
+			"set_input_files: absolute workspace paths. On cdp timeout / not_found / ambiguous / bot_wall / auth_wall — STOP CDP retries; "+
+			"browser_snapshot, then browser_handoff if a human/Google/OTP step is needed. Never type a Google password. open_gmail/search_gmail stay peer-only.",
+			map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"action": map[string]interface{}{"type": "string", "description": "click_button|click_text|open|click|type|press|eval|wait|set_input_files"},
+					"target": map[string]interface{}{"type": "string"},
+					"text":   map[string]interface{}{"type": "string"},
+					"x":      map[string]interface{}{"type": "integer"},
+					"y":      map[string]interface{}{"type": "integer"},
+				},
+				"required": []string{"action"},
+			}),
 		spec("computer_confirm", "Ask a human to Accept/Deny a high-risk action (default DENY after 120s). Surfaces in Marble harness UI (Accept/Deny card in the session), AND on the peer (notification/tray/mini-UI). Prefer telling the user to click Accept in Marble if they are remote from the peer. Do not assume acceptance.",
 			map[string]interface{}{
 				"type": "object",
