@@ -39,6 +39,9 @@ func (m *Manager) Act(ctx context.Context, action, target, text string, x, y int
 	}
 	m.queue.Lock()
 	defer m.queue.Unlock()
+	if _, err := m.listAndNote(ctx, tabFromContext(ctx)); err != nil {
+		return "", err
+	}
 
 	var out string
 	var err error

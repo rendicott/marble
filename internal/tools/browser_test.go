@@ -62,6 +62,41 @@ func TestBrowserCookieRedactionOnExecute(t *testing.T) {
 	}
 }
 
+func TestBrowserTabAwarenessSpecs(t *testing.T) {
+	var tabs, open, snap, act bool
+	for _, s := range allSpecs() {
+		props, _ := s.Function.Parameters["properties"].(map[string]interface{})
+		switch s.Function.Name {
+		case "browser_tabs":
+			tabs = true
+			if _, ok := props["activate"]; !ok {
+				t.Fatal("browser_tabs missing activate")
+			}
+			if !strings.Contains(s.Function.Description, "activate") {
+				t.Fatalf("browser_tabs description: %s", s.Function.Description)
+			}
+		case "browser_open":
+			open = true
+			if _, ok := props["tab"]; !ok {
+				t.Fatal("browser_open missing tab")
+			}
+		case "browser_snapshot":
+			snap = true
+			if _, ok := props["tab"]; !ok {
+				t.Fatal("browser_snapshot missing tab")
+			}
+		case "browser_act":
+			act = true
+			if _, ok := props["tab"]; !ok {
+				t.Fatal("browser_act missing tab")
+			}
+		}
+	}
+	if !tabs || !open || !snap || !act {
+		t.Fatalf("specs found tabs=%v open=%v snap=%v act=%v", tabs, open, snap, act)
+	}
+}
+
 func TestBrowserActVocabularyTool(t *testing.T) {
 	cfg := browser.DefaultConfig()
 	cfg.Enabled = true

@@ -82,6 +82,11 @@ type Manager struct {
 	runningHeadless bool
 	attachedOnly    bool       // mode=attach: never relaunch or kill the operator Chrome
 	queue           sync.Mutex // depth-1 CDP queue per manager/profile
+
+	// Per-session active tab (CDP targetId) and previously seen page targets.
+	// Concurrent Marble sessions share one Chrome; each keeps its own active id.
+	activeTab map[string]string
+	seenTabs  map[string]map[string]struct{}
 }
 
 // NewManager constructs a Manager. It does not launch Chrome.
@@ -95,6 +100,8 @@ func NewManager(memoryRoot string, cfg Config) *Manager {
 		Home:       currentHome(),
 		LocalApp:   currentLocalAppData(),
 		Display:    os.Getenv("DISPLAY") + os.Getenv("WAYLAND_DISPLAY"),
+		activeTab:  map[string]string{},
+		seenTabs:   map[string]map[string]struct{}{},
 	}
 }
 
@@ -268,6 +275,7 @@ func (m *Manager) Ensure(ctx context.Context, sessionID, profile string, force b
 	if err := m.Config.Validate(); err != nil {
 		return zero, err
 	}
+	ctx = ContextWithSession(ctx, sessionID)
 
 	name, prof, dir, err := m.resolveProfile(profile)
 	if err != nil {
@@ -304,6 +312,7 @@ func (m *Manager) Ensure(ctx context.Context, sessionID, profile string, force b
 			m.owned = false
 			m.endpoint = ""
 		}
+		m.resetTabStateLocked()
 		m.mu.Unlock()
 		releaseLock(m.MemoryRoot, dir, holder)
 	}
@@ -401,6 +410,7 @@ func (m *Manager) Ensure(ctx context.Context, sessionID, profile string, force b
 	m.binary = bin
 	m.runningHeadless = headless
 	m.attachedOnly = false
+	m.resetTabStateLocked()
 	m.mu.Unlock()
 	return m.ensureResult(ctx, name, endpoint, false)
 }
@@ -465,7 +475,7 @@ func (m *Manager) AttachedOnly() bool {
 }
 
 func (m *Manager) ensureResult(ctx context.Context, name, endpoint string, attached bool) (EnsureResult, error) {
-	tabs, _ := fetchTabs(ctx, m.http(), endpoint)
+	tabs, _ := m.listAndNote(ctx, "")
 	m.mu.Lock()
 	bin := m.binary
 	headless := m.runningHeadless
@@ -506,42 +516,87 @@ func (m *Manager) requireReady(ctx context.Context) (string, error) {
 	return ep, nil
 }
 
-// Tabs lists page targets.
+// Tabs lists page targets, including window.open popups.
 func (m *Manager) Tabs(ctx context.Context) ([]Tab, error) {
-	ep, err := m.requireReady(ctx)
-	if err != nil {
+	if _, err := m.requireReady(ctx); err != nil {
 		return nil, err
 	}
 	m.queue.Lock()
 	defer m.queue.Unlock()
-	return fetchTabs(ctx, m.http(), ep)
+	return m.listAndNote(ctx, "")
+}
+
+// ActivateTab brings a page target to the front and makes it the session's active tab.
+func (m *Manager) ActivateTab(ctx context.Context, tabID string) error {
+	tabID = strings.TrimSpace(tabID)
+	if tabID == "" {
+		return fmt.Errorf("tab id required")
+	}
+	if _, err := m.requireReady(ctx); err != nil {
+		return err
+	}
+	m.queue.Lock()
+	defer m.queue.Unlock()
+	tabs, err := m.listAndNote(ctx, "")
+	if err != nil {
+		return err
+	}
+	tab, ok := findTab(tabs, tabID)
+	if !ok {
+		return fmt.Errorf("unknown tab %q", tabID)
+	}
+	if err := m.activateTarget(ctx, tab); err != nil {
+		return err
+	}
+	m.setActiveTab(SessionFromContext(ctx), tab.ID)
+	if tab.URL != "" {
+		m.setLastURL(tab.URL)
+	}
+	return nil
 }
 
 // Open navigates or opens a new tab. Honours allowed_origins.
 func (m *Manager) Open(ctx context.Context, rawURL string, newTab bool) (string, error) {
+	opened, _, err := m.OpenTab(ctx, rawURL, newTab)
+	return opened, err
+}
+
+// OpenTab navigates or opens a new tab and returns the URL plus the CDP target id.
+// An explicit tab= on ctx operates on that tab without changing the session active tab.
+func (m *Manager) OpenTab(ctx context.Context, rawURL string, newTab bool) (string, string, error) {
 	if err := CheckAllowedOrigin(rawURL, m.Config.AllowedOrigins); err != nil {
-		return "", err
+		return "", "", err
 	}
 	u, err := NormalizeURL(rawURL)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if _, err := m.requireReady(ctx); err != nil {
-		return "", err
+		return "", "", err
 	}
 	m.queue.Lock()
 	defer m.queue.Unlock()
+	explicit := strings.TrimSpace(tabFromContext(ctx))
 	if newTab {
-		if err := m.openNewTab(ctx, u.String()); err != nil {
-			return "", err
+		id, err := m.openNewTab(ctx, u.String())
+		if err != nil {
+			return "", "", err
 		}
-	} else {
-		if err := m.navigate(ctx, u.String()); err != nil {
-			return "", err
+		m.setLastURL(u.String())
+		if explicit == "" && id != "" {
+			m.setActiveTab(SessionFromContext(ctx), id)
 		}
+		return u.String(), id, nil
+	}
+	if err := m.navigate(ctx, u.String()); err != nil {
+		return "", "", err
 	}
 	m.setLastURL(u.String())
-	return u.String(), nil
+	id := explicit
+	if id == "" {
+		id = m.activeTabID(SessionFromContext(ctx))
+	}
+	return u.String(), id, nil
 }
 
 func (m *Manager) navigate(ctx context.Context, urlStr string) error {
@@ -558,26 +613,68 @@ func (m *Manager) navigate(ctx context.Context, urlStr string) error {
 	})
 }
 
-func (m *Manager) openNewTab(ctx context.Context, urlStr string) error {
-	return m.withPage(ctx, func(s *cdpSession) error {
-		_, err := s.call(ctx, "Target.createTarget", map[string]interface{}{"url": urlStr})
-		return err
+func (m *Manager) openNewTab(ctx context.Context, urlStr string) (string, error) {
+	var targetID string
+	err := m.withBrowser(ctx, func(s *cdpSession) error {
+		raw, err := s.call(ctx, "Target.createTarget", map[string]interface{}{"url": urlStr})
+		if err != nil {
+			return err
+		}
+		var res struct {
+			TargetID string `json:"targetId"`
+		}
+		_ = json.Unmarshal(raw, &res)
+		targetID = res.TargetID
+		return nil
 	})
+	if err != nil {
+		// Page-level sessions on some Chrome builds still accept Target.createTarget.
+		err = m.withPage(ctx, func(s *cdpSession) error {
+			raw, e := s.call(ctx, "Target.createTarget", map[string]interface{}{"url": urlStr})
+			if e != nil {
+				return e
+			}
+			var res struct {
+				TargetID string `json:"targetId"`
+			}
+			_ = json.Unmarshal(raw, &res)
+			targetID = res.TargetID
+			return nil
+		})
+		if err != nil {
+			return "", err
+		}
+	}
+	if targetID == "" {
+		tabs, lerr := m.listAndNote(ctx, "")
+		if lerr == nil {
+			for i := len(tabs) - 1; i >= 0; i-- {
+				if tabs[i].URL == urlStr || strings.Contains(tabs[i].URL, urlStr) {
+					targetID = tabs[i].ID
+					break
+				}
+			}
+		}
+	}
+	return targetID, nil
 }
 
-// Snapshot returns peer-shaped page text for the active tab.
+// Snapshot returns peer-shaped page text for the active tab (or ctx tab=).
 func (m *Manager) Snapshot(ctx context.Context) (string, error) {
-	ep, err := m.requireReady(ctx)
-	if err != nil {
+	if _, err := m.requireReady(ctx); err != nil {
 		return "", err
 	}
 	m.queue.Lock()
 	defer m.queue.Unlock()
-	tabs, err := fetchTabs(ctx, m.http(), ep)
+	tabs, err := m.listAndNote(ctx, tabFromContext(ctx))
 	if err != nil {
 		return "", err
 	}
 	tabsJSON, _ := json.MarshalIndent(publicTabs(tabs), "", "  ")
+	activeID := strings.TrimSpace(tabFromContext(ctx))
+	if activeID == "" {
+		activeID = m.activeTabID(SessionFromContext(ctx))
+	}
 	var bodyText string
 	sctx, cancel := context.WithTimeout(ctx, 14*time.Second)
 	defer cancel()
@@ -608,8 +705,12 @@ func (m *Manager) Snapshot(ctx context.Context) (string, error) {
 		}
 		return nil
 	})
+	head := "tabs:\n" + string(tabsJSON) + "\n"
+	if activeID != "" {
+		head += "active_tab: " + activeID + "\n"
+	}
 	if err != nil {
-		out := "tabs:\n" + string(tabsJSON) + "\n\nsnapshot error: " + err.Error() +
+		out := head + "\nsnapshot error: " + err.Error() +
 			"\n// tip: page may be stuck. Re-open the URL, wait, or browser_snapshot again.\n"
 		return ScrubResult(out), nil
 	}
@@ -618,7 +719,7 @@ func (m *Manager) Snapshot(ctx context.Context) (string, error) {
 	} else if IsAuthWall(m.LastURL(), bodyText) {
 		bodyText += "\n\n// WARNING: " + AuthWallHint + "\n"
 	}
-	out := "tabs:\n" + string(tabsJSON) + "\n\nactive_page:\n"
+	out := head + "\nactive_page:\n"
 	if bodyText != "" {
 		var pretty map[string]interface{}
 		if json.Unmarshal([]byte(bodyText), &pretty) == nil {
@@ -640,7 +741,7 @@ func publicTabs(tabs []Tab) []map[string]string {
 }
 
 func (m *Manager) withPage(ctx context.Context, fn func(*cdpSession) error) error {
-	wsURL, err := m.activePageWS(ctx)
+	wsURL, err := m.pageWS(ctx, tabFromContext(ctx))
 	if err != nil {
 		return err
 	}
@@ -652,50 +753,257 @@ func (m *Manager) withPage(ctx context.Context, fn func(*cdpSession) error) erro
 	return fn(s)
 }
 
-func (m *Manager) activePageWS(ctx context.Context) (string, error) {
+func (m *Manager) withBrowser(ctx context.Context, fn func(*cdpSession) error) error {
+	wsURL, err := m.browserWS(ctx)
+	if err != nil {
+		return err
+	}
+	s, err := m.dial(ctx, wsURL)
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	return fn(s)
+}
+
+func (m *Manager) browserWS(ctx context.Context) (string, error) {
 	m.mu.Lock()
 	ep := m.endpoint
-	last := m.lastURL
 	m.mu.Unlock()
-	tabs, err := fetchTabs(ctx, m.http(), ep)
+	if ep == "" {
+		return "", fmt.Errorf("browser not started — call browser_ensure first")
+	}
+	info, err := m.probe(ctx, ep)
 	if err != nil {
 		return "", err
 	}
-	var lastHit, https, blank, other string
+	if strings.TrimSpace(info.WebSocketDebuggerURL) == "" {
+		return "", fmt.Errorf("no browser websocket")
+	}
+	return info.WebSocketDebuggerURL, nil
+}
+
+func (m *Manager) listAndNote(ctx context.Context, explicitTab string) ([]Tab, error) {
+	m.mu.Lock()
+	ep := m.endpoint
+	m.mu.Unlock()
+	if ep == "" {
+		return nil, fmt.Errorf("browser not started — call browser_ensure first")
+	}
+	tabs, err := fetchTabs(ctx, m.http(), ep)
+	if err != nil {
+		return nil, err
+	}
+	if infos, ierr := m.fetchTargetInfos(ctx); ierr == nil {
+		tabs = mergeOpenerIDs(tabs, infos)
+	}
+	m.noteTabs(SessionFromContext(ctx), tabs, explicitTab)
+	return tabs, nil
+}
+
+func (m *Manager) fetchTargetInfos(ctx context.Context) ([]targetInfo, error) {
+	var infos []targetInfo
+	err := m.withBrowser(ctx, func(s *cdpSession) error {
+		raw, err := s.call(ctx, "Target.getTargets", nil)
+		if err != nil {
+			return err
+		}
+		var res struct {
+			TargetInfos []targetInfo `json:"targetInfos"`
+		}
+		if err := json.Unmarshal(raw, &res); err != nil {
+			return err
+		}
+		infos = res.TargetInfos
+		return nil
+	})
+	return infos, err
+}
+
+func (m *Manager) noteTabs(sessionID string, tabs []Tab, explicitTab string) {
+	if m == nil {
+		return
+	}
+	live := make(map[string]Tab, len(tabs))
+	for _, t := range tabs {
+		if t.ID != "" {
+			live[t.ID] = t
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.activeTab == nil {
+		m.activeTab = map[string]string{}
+	}
+	if m.seenTabs == nil {
+		m.seenTabs = map[string]map[string]struct{}{}
+	}
+	seen := m.seenTabs[sessionID]
+	if seen == nil {
+		seen = map[string]struct{}{}
+		m.seenTabs[sessionID] = seen
+	}
+	var newestPopup string
+	for _, t := range tabs {
+		if t.ID == "" {
+			continue
+		}
+		_, already := seen[t.ID]
+		seen[t.ID] = struct{}{}
+		if already {
+			continue
+		}
+		// window.open popups carry openerId. Background targets (createTarget,
+		// restored tabs) do not steal the session's active tab.
+		if t.OpenerID != "" {
+			newestPopup = t.ID
+		}
+	}
+	active := m.activeTab[sessionID]
+	if active != "" {
+		if _, ok := live[active]; !ok {
+			active = ""
+			m.activeTab[sessionID] = ""
+		}
+	}
+	if newestPopup != "" && strings.TrimSpace(explicitTab) == "" {
+		m.activeTab[sessionID] = newestPopup
+		return
+	}
+	if active == "" {
+		if id := pickDefaultTab(tabs, m.lastURL); id != "" {
+			m.activeTab[sessionID] = id
+		}
+	}
+}
+
+func pickDefaultTab(tabs []Tab, last string) string {
+	var lastHit, https, blank, other, first string
 	for i := len(tabs) - 1; i >= 0; i-- {
 		t := tabs[i]
-		if t.WSURL == "" {
+		if t.ID == "" {
 			continue
+		}
+		if first == "" {
+			first = t.ID
 		}
 		u := t.URL
 		switch {
 		case u == "about:blank" || u == "" || strings.Contains(u, "chrome://newtab"):
 			if blank == "" {
-				blank = t.WSURL
+				blank = t.ID
 			}
 		case last != "" && (u == last || strings.Contains(u, last) || strings.Contains(last, u)):
 			if lastHit == "" {
-				lastHit = t.WSURL
+				lastHit = t.ID
 			}
 		case strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://"):
 			if https == "" {
-				https = t.WSURL
+				https = t.ID
 			}
 		default:
 			if other == "" {
-				other = t.WSURL
+				other = t.ID
 			}
 		}
 	}
-	for _, cand := range []string{lastHit, https, blank, other} {
+	for _, cand := range []string{lastHit, https, blank, other, first} {
 		if cand != "" {
-			return cand, nil
+			return cand
 		}
+	}
+	return ""
+}
+
+func (m *Manager) pageWS(ctx context.Context, tabID string) (string, error) {
+	tabs, err := m.listAndNote(ctx, tabID)
+	if err != nil {
+		return "", err
+	}
+	want := strings.TrimSpace(tabID)
+	if want == "" {
+		want = m.activeTabID(SessionFromContext(ctx))
+	}
+	if want != "" {
+		tab, ok := findTab(tabs, want)
+		if !ok {
+			return "", fmt.Errorf("unknown tab %q", want)
+		}
+		if tab.WSURL == "" {
+			return "", fmt.Errorf("tab %q has no websocket", want)
+		}
+		return tab.WSURL, nil
 	}
 	if len(tabs) > 0 && tabs[0].WSURL != "" {
 		return tabs[0].WSURL, nil
 	}
 	return "", fmt.Errorf("no page websocket")
+}
+
+func (m *Manager) activateTarget(ctx context.Context, tab Tab) error {
+	err := m.withBrowser(ctx, func(s *cdpSession) error {
+		_, e := s.call(ctx, "Target.activateTarget", map[string]interface{}{"targetId": tab.ID})
+		return e
+	})
+	if err == nil {
+		return nil
+	}
+	if tab.WSURL == "" {
+		return err
+	}
+	s, derr := m.dial(ctx, tab.WSURL)
+	if derr != nil {
+		return err
+	}
+	defer s.close()
+	_, berr := s.call(ctx, "Page.bringToFront", nil)
+	if berr != nil {
+		return err
+	}
+	return nil
+}
+
+func findTab(tabs []Tab, id string) (Tab, bool) {
+	for _, t := range tabs {
+		if t.ID == id {
+			return t, true
+		}
+	}
+	return Tab{}, false
+}
+
+func (m *Manager) setActiveTab(sessionID, tabID string) {
+	if m == nil || tabID == "" {
+		return
+	}
+	m.mu.Lock()
+	if m.activeTab == nil {
+		m.activeTab = map[string]string{}
+	}
+	m.activeTab[sessionID] = tabID
+	m.mu.Unlock()
+}
+
+func (m *Manager) activeTabID(sessionID string) string {
+	if m == nil {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.activeTab == nil {
+		return ""
+	}
+	return m.activeTab[sessionID]
+}
+
+// ActiveTabID is the session's current CDP target id, if known.
+func (m *Manager) ActiveTabID(sessionID string) string {
+	return m.activeTabID(sessionID)
+}
+
+func (m *Manager) resetTabStateLocked() {
+	m.activeTab = map[string]string{}
+	m.seenTabs = map[string]map[string]struct{}{}
 }
 
 func (m *Manager) setLastURL(u string) {

@@ -21,6 +21,7 @@ func (m *Manager) EnsureHeadful(ctx context.Context, sessionID, profile string) 
 	if profile == "" {
 		profile = m.CurrentProfile()
 	}
+	ctx = ContextWithSession(ctx, sessionID)
 	res, err := m.Ensure(ctx, sessionID, profile, false)
 	if err != nil {
 		return zero, err
@@ -98,6 +99,7 @@ func (m *Manager) EnsureHeadful(ctx context.Context, sessionID, profile string) 
 	m.binary = bin
 	m.runningHeadless = false
 	m.attachedOnly = false
+	m.resetTabStateLocked()
 	m.mu.Unlock()
 	_ = holder
 	m.raiseWindow()
@@ -390,13 +392,21 @@ func (m *Manager) ActivePageURL(ctx context.Context) string {
 	if m == nil {
 		return ""
 	}
-	ep, err := m.requireReady(ctx)
+	if _, err := m.requireReady(ctx); err != nil {
+		return m.LastURL()
+	}
+	tabs, err := m.listAndNote(ctx, tabFromContext(ctx))
 	if err != nil {
 		return m.LastURL()
 	}
-	tabs, err := fetchTabs(ctx, m.http(), ep)
-	if err != nil {
-		return m.LastURL()
+	want := strings.TrimSpace(tabFromContext(ctx))
+	if want == "" {
+		want = m.activeTabID(SessionFromContext(ctx))
+	}
+	if want != "" {
+		if tab, ok := findTab(tabs, want); ok && tab.URL != "" {
+			return tab.URL
+		}
 	}
 	last := m.LastURL()
 	for i := len(tabs) - 1; i >= 0; i-- {

@@ -38,7 +38,18 @@ func (r *Registry) browserCtx(tc *TurnContext) (context.Context, context.CancelF
 	if tc != nil && tc.Ctx != nil {
 		parent = tc.Ctx
 	}
+	if tc != nil {
+		parent = browser.ContextWithSession(parent, tc.SessionID)
+	}
 	return context.WithTimeout(parent, 90*time.Second)
+}
+
+func withOptionalTab(ctx context.Context, tab string) context.Context {
+	tab = strings.TrimSpace(tab)
+	if tab == "" {
+		return ctx
+	}
+	return browser.ContextWithTab(ctx, tab)
 }
 
 func (r *Registry) browserEnsure(argsJSON string, tc *TurnContext) (string, error) {
@@ -76,11 +87,23 @@ func (r *Registry) browserTabs(argsJSON string, tc *TurnContext) (string, error)
 	if err := r.browserReady(); err != nil {
 		return "", err
 	}
+	var args struct {
+		Activate string `json:"activate"`
+	}
+	_ = parseArgs(argsJSON, &args)
 	ctx, cancel := r.browserCtx(tc)
 	defer cancel()
 	drv := r.browserDriver()
 	if drv == nil {
 		return "", fmt.Errorf("browser not configured")
+	}
+	if activate := strings.TrimSpace(args.Activate); activate != "" {
+		if r.Browser == nil {
+			return "", fmt.Errorf("browser not configured")
+		}
+		if err := r.Browser.ActivateTab(ctx, activate); err != nil {
+			return "", err
+		}
 	}
 	tabs, err := drv.Tabs(ctx)
 	if err != nil {
@@ -106,21 +129,25 @@ func (r *Registry) browserOpen(argsJSON string, tc *TurnContext) (string, error)
 	var args struct {
 		URL    string `json:"url"`
 		NewTab bool   `json:"new_tab"`
+		Tab    string `json:"tab"`
 	}
 	if err := parseArgs(argsJSON, &args); err != nil {
 		return "", err
 	}
 	ctx, cancel := r.browserCtx(tc)
 	defer cancel()
-	drv := r.browserDriver()
-	if drv == nil {
+	ctx = withOptionalTab(ctx, args.Tab)
+	if r.Browser == nil {
 		return "", fmt.Errorf("browser not configured")
 	}
-	opened, err := drv.Open(ctx, args.URL, args.NewTab)
+	opened, tabID, err := r.Browser.OpenTab(ctx, args.URL, args.NewTab)
 	if err != nil {
 		return "", steerLocalBrowser(err)
 	}
 	out := "opened " + opened
+	if args.NewTab && tabID != "" {
+		out += " tab=" + tabID
+	}
 	return r.annotateAuthWall(ctx, out), nil
 }
 
@@ -129,11 +156,13 @@ func (r *Registry) browserSnapshot(argsJSON string, tc *TurnContext) (string, er
 		return "", err
 	}
 	var args struct {
-		AttachScreenshot bool `json:"attach_screenshot"`
+		AttachScreenshot bool   `json:"attach_screenshot"`
+		Tab              string `json:"tab"`
 	}
 	_ = parseArgs(argsJSON, &args)
 	ctx, cancel := r.browserCtx(tc)
 	defer cancel()
+	ctx = withOptionalTab(ctx, args.Tab)
 	drv := r.browserDriver()
 	if drv == nil {
 		return "", fmt.Errorf("browser not configured")
@@ -211,6 +240,11 @@ func (r *Registry) browserAct(argsJSON string, tc *TurnContext) (string, error) 
 	}
 	ctx, cancel := r.browserCtx(tc)
 	defer cancel()
+	var tabArg struct {
+		Tab string `json:"tab"`
+	}
+	_ = parseArgs(argsJSON, &tabArg)
+	ctx = withOptionalTab(ctx, tabArg.Tab)
 	drv := r.browserDriver()
 	if drv == nil {
 		return "", fmt.Errorf("browser not configured")
@@ -388,6 +422,9 @@ func (r *Registry) browserHandoff(argsJSON string, tc *TurnContext) (string, err
 		parent = tc.Ctx
 	}
 	timeout := r.handoffTimeout()
+	if sid != "" {
+		parent = browser.ContextWithSession(parent, sid)
+	}
 	ctx, cancel := context.WithTimeout(parent, timeout+30*time.Second)
 	defer cancel()
 

@@ -47,123 +47,256 @@ type fakeCDPCall struct {
 	Params map[string]interface{}
 }
 
+type fakePage struct {
+	ID       string
+	Title    string
+	URL      string
+	Text     string
+	OpenerID string
+}
+
 type fakeChrome struct {
-	srv     *httptest.Server
-	mu      sync.Mutex
-	url     string
-	title   string
-	text    string
-	evalVal string
-	shotB64 string
-	shotW   int
-	shotH   int
-	calls   []fakeCDPCall
-	typed   string
+	srv       *httptest.Server
+	mu        sync.Mutex
+	url       string
+	title     string
+	text      string
+	evalVal   string
+	shotB64   string
+	shotW     int
+	shotH     int
+	calls     []fakeCDPCall
+	typed     string
+	pages     []fakePage
+	activated string
+	nextID    int
 }
 
 func startFakeChrome(t *testing.T) *fakeChrome {
 	t.Helper()
-	fc := &fakeChrome{url: "https://example.com/", title: "Example", text: "hello world", evalVal: `"ok"`}
+	fc := &fakeChrome{url: "https://example.com/", title: "Example", text: "hello world", evalVal: `"ok"`, nextID: 2}
+	fc.pages = []fakePage{{ID: "1", Title: fc.title, URL: fc.url, Text: fc.text}}
 	fc.shotW, fc.shotH = 2, 3
 	fc.shotB64 = tinyShotPNGBase64(t, fc.shotW, fc.shotH)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/json/version", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]string{
 			"Browser":              "FakeChrome/1.0",
-			"webSocketDebuggerUrl": "ws" + strings.TrimPrefix(fc.srv.URL, "http") + "/devtools/page/1",
+			"webSocketDebuggerUrl": "ws" + strings.TrimPrefix(fc.srv.URL, "http") + "/devtools/browser",
 		})
 	})
 	mux.HandleFunc("/json/list", func(w http.ResponseWriter, r *http.Request) {
 		fc.mu.Lock()
 		defer fc.mu.Unlock()
-		_ = json.NewEncoder(w).Encode([]map[string]string{{
-			"id":                   "1",
-			"type":                 "page",
-			"title":                fc.title,
-			"url":                  fc.url,
-			"webSocketDebuggerUrl": "ws" + strings.TrimPrefix(fc.srv.URL, "http") + "/devtools/page/1",
-		}})
+		fc.syncPrimaryLocked()
+		rows := make([]map[string]string, 0, len(fc.pages))
+		wsBase := "ws" + strings.TrimPrefix(fc.srv.URL, "http")
+		for _, p := range fc.pages {
+			row := map[string]string{
+				"id":                   p.ID,
+				"type":                 "page",
+				"title":                p.Title,
+				"url":                  p.URL,
+				"webSocketDebuggerUrl": wsBase + "/devtools/page/" + p.ID,
+			}
+			if p.OpenerID != "" {
+				row["openerId"] = p.OpenerID
+			}
+			rows = append(rows, row)
+		}
+		_ = json.NewEncoder(w).Encode(rows)
 	})
 	up := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	mux.HandleFunc("/devtools/page/1", func(w http.ResponseWriter, r *http.Request) {
-		conn, err := up.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-		for {
-			_, data, err := conn.ReadMessage()
+	handleWS := func(pageID string, browserLevel bool) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			conn, err := up.Upgrade(w, r, nil)
 			if err != nil {
 				return
 			}
-			var msg struct {
-				ID     int64                  `json:"id"`
-				Method string                 `json:"method"`
-				Params map[string]interface{} `json:"params"`
-			}
-			if json.Unmarshal(data, &msg) != nil {
-				continue
-			}
-			result := map[string]interface{}{}
-			fc.mu.Lock()
-			fc.calls = append(fc.calls, fakeCDPCall{Method: msg.Method, Params: msg.Params})
-			fc.mu.Unlock()
-			switch msg.Method {
-			case "Runtime.evaluate":
-				expr, _ := msg.Params["expression"].(string)
+			defer conn.Close()
+			for {
+				_, data, err := conn.ReadMessage()
+				if err != nil {
+					return
+				}
+				var msg struct {
+					ID     int64                  `json:"id"`
+					Method string                 `json:"method"`
+					Params map[string]interface{} `json:"params"`
+				}
+				if json.Unmarshal(data, &msg) != nil {
+					continue
+				}
+				result := map[string]interface{}{}
 				fc.mu.Lock()
-				val := fc.evalResult(expr)
+				fc.calls = append(fc.calls, fakeCDPCall{Method: msg.Method, Params: msg.Params})
+				fc.syncPrimaryLocked()
 				fc.mu.Unlock()
-				result = map[string]interface{}{
-					"result": map[string]interface{}{"type": "string", "value": val},
-				}
-			case "Page.navigate":
-				if u, _ := msg.Params["url"].(string); u != "" {
+				switch msg.Method {
+				case "Target.getTargets":
 					fc.mu.Lock()
-					fc.url = u
+					infos := make([]map[string]interface{}, 0, len(fc.pages))
+					for _, p := range fc.pages {
+						info := map[string]interface{}{
+							"targetId": p.ID, "type": "page", "title": p.Title, "url": p.URL, "attached": true,
+						}
+						if p.OpenerID != "" {
+							info["openerId"] = p.OpenerID
+						}
+						infos = append(infos, info)
+					}
+					fc.mu.Unlock()
+					result = map[string]interface{}{"targetInfos": infos}
+				case "Target.activateTarget":
+					id, _ := msg.Params["targetId"].(string)
+					fc.mu.Lock()
+					fc.activated = id
+					fc.mu.Unlock()
+				case "Target.createTarget":
+					u, _ := msg.Params["url"].(string)
+					fc.mu.Lock()
+					id := fmtNextID(fc)
+					fc.pages = append(fc.pages, fakePage{ID: id, Title: "New Tab", URL: u, Text: "new tab " + id})
+					fc.mu.Unlock()
+					result = map[string]interface{}{"targetId": id}
+				case "Runtime.evaluate":
+					expr, _ := msg.Params["expression"].(string)
+					fc.mu.Lock()
+					val := fc.evalResultFor(pageID, expr)
+					fc.mu.Unlock()
+					result = map[string]interface{}{
+						"result": map[string]interface{}{"type": "string", "value": val},
+					}
+				case "Page.navigate":
+					if u, _ := msg.Params["url"].(string); u != "" {
+						fc.mu.Lock()
+						fc.setPageURLLocked(pageID, u)
+						fc.mu.Unlock()
+					}
+				case "Network.getAllCookies":
+					result = map[string]interface{}{
+						"cookies": []map[string]string{
+							{"name": "sid", "value": "SECRETCOOKIEVALUE", "domain": ".example.com"},
+						},
+					}
+				case "Page.captureScreenshot":
+					fc.mu.Lock()
+					result = map[string]interface{}{"data": fc.shotB64}
+					fc.mu.Unlock()
+				case "Input.insertText":
+					if typed, _ := msg.Params["text"].(string); typed != "" {
+						fc.mu.Lock()
+						fc.typed = typed
+						fc.mu.Unlock()
+					}
+				case "Page.bringToFront":
+					fc.mu.Lock()
+					fc.activated = pageID
 					fc.mu.Unlock()
 				}
-			case "Target.createTarget":
-				if u, _ := msg.Params["url"].(string); u != "" {
-					fc.mu.Lock()
-					fc.url = u
-					fc.mu.Unlock()
-				}
-				result = map[string]interface{}{"targetId": "2"}
-			case "Network.getAllCookies":
-				result = map[string]interface{}{
-					"cookies": []map[string]string{
-						{"name": "sid", "value": "SECRETCOOKIEVALUE", "domain": ".example.com"},
-					},
-				}
-			case "Page.captureScreenshot":
-				fc.mu.Lock()
-				result = map[string]interface{}{"data": fc.shotB64}
-				fc.mu.Unlock()
-			case "Input.insertText":
-				if t, _ := msg.Params["text"].(string); t != "" {
-					fc.mu.Lock()
-					fc.typed = t
-					fc.mu.Unlock()
-				}
+				_ = browserLevel
+				_ = conn.WriteJSON(map[string]interface{}{"id": msg.ID, "result": result})
 			}
-			_ = conn.WriteJSON(map[string]interface{}{"id": msg.ID, "result": result})
 		}
+	}
+	mux.HandleFunc("/devtools/browser", handleWS("", true))
+	mux.HandleFunc("/devtools/page/", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimPrefix(r.URL.Path, "/devtools/page/")
+		handleWS(id, false)(w, r)
 	})
 	fc.srv = httptest.NewServer(mux)
 	t.Cleanup(fc.srv.Close)
 	return fc
 }
 
+func fmtNextID(fc *fakeChrome) string {
+	id := fc.nextID
+	fc.nextID++
+	return itoa(id)
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [16]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
+}
+
+func (fc *fakeChrome) syncPrimaryLocked() {
+	if len(fc.pages) == 0 {
+		fc.pages = []fakePage{{ID: "1", Title: fc.title, URL: fc.url, Text: fc.text}}
+		return
+	}
+	for i := range fc.pages {
+		if fc.pages[i].ID == "1" {
+			fc.pages[i].Title = fc.title
+			fc.pages[i].URL = fc.url
+			fc.pages[i].Text = fc.text
+			return
+		}
+	}
+}
+
+func (fc *fakeChrome) setPageURLLocked(pageID, u string) {
+	if pageID == "" || pageID == "1" {
+		fc.url = u
+	}
+	for i := range fc.pages {
+		if fc.pages[i].ID == pageID || (pageID == "" && fc.pages[i].ID == "1") {
+			fc.pages[i].URL = u
+			return
+		}
+	}
+}
+
+func (fc *fakeChrome) addPage(p fakePage) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	fc.syncPrimaryLocked()
+	fc.pages = append(fc.pages, p)
+	if n := atoiSafe(p.ID); n >= fc.nextID {
+		fc.nextID = n + 1
+	}
+}
+
+func atoiSafe(s string) int {
+	n := 0
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return 0
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n
+}
+
 func (fc *fakeChrome) evalResult(expr string) string {
+	return fc.evalResultFor("1", expr)
+}
+
+func (fc *fakeChrome) evalResultFor(pageID, expr string) string {
+	title, url, text := fc.title, fc.url, fc.text
+	for _, p := range fc.pages {
+		if p.ID == pageID || (pageID == "" && p.ID == "1") {
+			title, url, text = p.Title, p.URL, p.Text
+			break
+		}
+	}
 	switch {
 	case strings.Contains(expr, "document.title"):
 		b, _ := json.Marshal(map[string]interface{}{
-			"title": fc.title, "url": fc.url, "text": fc.text, "buttons": []string{"Save"},
+			"title": title, "url": url, "text": text, "buttons": []string{"Save"},
 		})
 		return string(b)
 	case strings.Contains(expr, "info.ok") || strings.Contains(expr, "selector_found"):
-		return `{"ok":true,"url":"` + fc.url + `"}`
+		return `{"ok":true,"url":"` + url + `"}`
 	case strings.Contains(expr, "candidates"):
 		return `{"ok":true,"preview":"Save"}`
 	case strings.Contains(expr, "#identifierId"):

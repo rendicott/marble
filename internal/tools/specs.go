@@ -435,22 +435,32 @@ func allSpecs() []model.ToolSpec {
 					"profile": map[string]interface{}{"type": "string", "description": "configured profile name; empty = session override or default_profile"},
 				},
 			}),
-		spec("browser_tabs", "List local browser tabs (id, title, url) via CDP.",
-			map[string]interface{}{"type": "object", "properties": map[string]interface{}{}}),
-		spec("browser_open", "Open a URL in the local Chrome profile. Honours allowed_origins.",
+		spec("browser_tabs", "List local browser tabs (id, title, url) via CDP, including window.open popups. "+
+			"Optional activate=<tab_id> brings that tab to the front (Target.activateTarget) and makes it the session active tab for snapshot/act.",
+			map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"activate": map[string]interface{}{"type": "string", "description": "CDP tab/target id to activate; empty = list only"},
+				},
+			}),
+		spec("browser_open", "Open a URL in the local Chrome profile. Honours allowed_origins. "+
+			"new_tab=true returns the new tab id. Optional tab=<id> navigates that tab without changing the session active tab.",
 			map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
 					"url":     map[string]interface{}{"type": "string"},
 					"new_tab": map[string]interface{}{"type": "boolean"},
+					"tab":     map[string]interface{}{"type": "string", "description": "CDP tab/target id; empty = session active tab"},
 				},
 				"required": []string{"url"},
 			}),
-		spec("browser_snapshot", "Page text snapshot of the active local tab (CDP). If result has snapshot error, cdp timeout, bot_wall/akam-sw, auth_wall, or empty text: stop CDP retries; snapshot again, browser_handoff on a Google/human wall, or report. Do not use computer_screenshot for the local browser. Optional attach_screenshot=true captures a viewport PNG and stages it as a durable chat attachment (attachment_id).",
+		spec("browser_snapshot", "Page text snapshot of the active local tab (CDP). Optional tab=<id> snapshots that tab without changing the session active tab. "+
+			"window.open popups become the active tab automatically. If result has snapshot error, cdp timeout, bot_wall/akam-sw, auth_wall, or empty text: stop CDP retries; snapshot again, browser_handoff on a Google/human wall, or report. Do not use computer_screenshot for the local browser. Optional attach_screenshot=true captures a viewport PNG and stages it as a durable chat attachment (attachment_id).",
 			map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
 					"attach_screenshot": map[string]interface{}{"type": "boolean", "description": "If true, capture a viewport PNG after the text snapshot and stage it as a chat attachment. Default false."},
+					"tab":               map[string]interface{}{"type": "string", "description": "CDP tab/target id; empty = session active tab"},
 				},
 			}),
 		spec("browser_profile", "List, inspect, or select a configured local browser profile. "+
@@ -477,7 +487,8 @@ func allSpecs() []model.ToolSpec {
 			}),
 		spec("browser_act", "Local Chrome CDP. actions: click_button|click_text|open|click|type|press|eval|wait|set_input_files. "+
 			"Prefer click_button for labeled buttons; click_text for links/rows. wait: text=substring and/or target=CSS, x=timeout_ms. "+
-			"set_input_files: absolute workspace paths. On cdp timeout / not_found / ambiguous / bot_wall / auth_wall — STOP CDP retries; "+
+			"set_input_files: absolute workspace paths. Optional tab=<id> acts on that tab without changing the session active tab. "+
+			"On cdp timeout / not_found / ambiguous / bot_wall / auth_wall — STOP CDP retries; "+
 			"browser_snapshot, then browser_handoff if a human/Google/OTP step is needed. Never type a Google password. open_gmail/search_gmail stay peer-only.",
 			map[string]interface{}{
 				"type": "object",
@@ -487,6 +498,7 @@ func allSpecs() []model.ToolSpec {
 					"text":   map[string]interface{}{"type": "string"},
 					"x":      map[string]interface{}{"type": "integer"},
 					"y":      map[string]interface{}{"type": "integer"},
+					"tab":    map[string]interface{}{"type": "string", "description": "CDP tab/target id; empty = session active tab"},
 				},
 				"required": []string{"action"},
 			}),

@@ -22,13 +22,24 @@ type VersionInfo struct {
 	WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
 }
 
-// Tab is one CDP page target.
+// Tab is one CDP page target. ID is the stable CDP targetId.
 type Tab struct {
-	ID    string `json:"id"`
-	Type  string `json:"type"`
-	Title string `json:"title"`
-	URL   string `json:"url"`
-	WSURL string `json:"webSocketDebuggerUrl"`
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Title    string `json:"title"`
+	URL      string `json:"url"`
+	WSURL    string `json:"webSocketDebuggerUrl"`
+	OpenerID string `json:"openerId,omitempty"`
+}
+
+// targetInfo is Chrome's Target.TargetInfo (browser-level Target.getTargets).
+type targetInfo struct {
+	TargetID string `json:"targetId"`
+	Type     string `json:"type"`
+	Title    string `json:"title"`
+	URL      string `json:"url"`
+	OpenerID string `json:"openerId"`
+	Attached bool   `json:"attached"`
 }
 
 // HTTPDoer is the injected HTTP client used for /json/version and /json/list.
@@ -117,6 +128,24 @@ func fetchTabs(ctx context.Context, client HTTPDoer, endpoint string) ([]Tab, er
 		}
 	}
 	return pages, nil
+}
+
+func mergeOpenerIDs(pages []Tab, infos []targetInfo) []Tab {
+	if len(pages) == 0 || len(infos) == 0 {
+		return pages
+	}
+	byID := make(map[string]string, len(infos))
+	for _, info := range infos {
+		if info.TargetID != "" && info.OpenerID != "" {
+			byID[info.TargetID] = info.OpenerID
+		}
+	}
+	for i := range pages {
+		if pages[i].OpenerID == "" {
+			pages[i].OpenerID = byID[pages[i].ID]
+		}
+	}
+	return pages
 }
 
 func dialCDP(ctx context.Context, wsURL string) (*cdpSession, error) {

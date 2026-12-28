@@ -4,6 +4,13 @@
 
 > **MVP status.** Marble is intentionally minimal. A process-wide CLI model is always available as fallback; additional models live in a **Settings catalog** (per-session + optional cron pin). Optional **Google OAuth** allowlist (shared full-admin sessions) and a **single writer** per memory directory. Expect sharp edges; design decisions live in [`adr/`](adr/).
 
+## What's new in v0.4.51
+
+Highlights since **[v0.4.50](https://github.com/rendicott/marble/releases/tag/v0.4.50)**. No schema change. `marble.db` stays at schema **v17**, the memory index at **v2**.
+
+- **Popup tabs are first-class**: `window.open` targets (OAuth popups, email "Change Password" links) are auto-detected and activated, so `browser_snapshot` / `browser_act` see them without any prompt. `browser_tabs` gains `activate=<id>`; `snapshot`/`act` accept `tab=<id>` to read or drive a background tab without switching focus.
+- Per-session active-tab state (`internal/browser/session.go`): tabs opened by a session's page become that session's target; closing it falls back to the most-recently-focused tab.
+
 ## What's new in v0.4.44
 
 Highlights since **[v0.4.43](https://github.com/rendicott/marble/releases/tag/v0.4.43)**. No schema change. `marble.db` stays at schema **v16**, the memory index at **v2**.
