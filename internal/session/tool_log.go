@@ -37,7 +37,7 @@ func (r *Runner) recordToolCall(s *Session, name, callID, args string, obs tools
 		TS:          time.Now().UTC().Format(time.RFC3339),
 		ToolName:    name,
 		ToolCallID:  callID,
-		ArgsJSON:    args,
+		ArgsJSON:    tools.RedactPasswordArgs(args),
 		OK:          1,
 		LatencyMS:   latencyMS,
 		ResultChars: len(obs.Text),

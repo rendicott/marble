@@ -27,7 +27,13 @@ func ValidActAction(action string) bool {
 
 // Act performs a local CDP action using the peer vocabulary.
 func (m *Manager) Act(ctx context.Context, action, target, text string, x, y int) (string, error) {
+	return m.ActMode(ctx, action, target, text, "", x, y)
+}
+
+// ActMode is Act plus type mode ("insert"|"native"). Empty mode defaults to insert.
+func (m *Manager) ActMode(ctx context.Context, action, target, text, mode string, x, y int) (string, error) {
 	action = strings.ToLower(strings.TrimSpace(action))
+	mode = strings.ToLower(strings.TrimSpace(mode))
 	if action == "open_gmail" || action == "search_gmail" {
 		return "", fmt.Errorf("action %q is peer-only until P2; use browser_open / browser_act on the local profile", action)
 	}
@@ -185,6 +191,12 @@ func (m *Manager) Act(ctx context.Context, action, target, text string, x, y int
 				if res.Result.Value == "not_found" {
 					return fmt.Errorf("selector not found: %s", target)
 				}
+			}
+			if mode == "native" {
+				return cdpNativeType(ctx, s, text)
+			}
+			if mode != "" && mode != "insert" {
+				return fmt.Errorf("type mode must be insert|native")
 			}
 			_, err := s.call(ctx, "Input.insertText", map[string]interface{}{"text": text})
 			return err
@@ -413,6 +425,24 @@ func validateCSSSelector(sel string) error {
 	if strings.Contains(low, ":contains") || strings.Contains(low, ":has(") ||
 		strings.Contains(low, ":eq(") || strings.Contains(sel, "$(") {
 		return fmt.Errorf("invalid CSS selector %q — jQuery pseudos are not supported; use action=click_button", sel)
+	}
+	return nil
+}
+
+// cdpNativeType dispatches rawKeyDown+char per rune so Chrome form heuristics fire.
+func cdpNativeType(ctx context.Context, s *cdpSession, text string) error {
+	for _, r := range text {
+		ch := string(r)
+		if _, err := s.call(ctx, "Input.dispatchKeyEvent", map[string]interface{}{
+			"type": "rawKeyDown", "key": ch, "text": ch, "unmodifiedText": ch,
+		}); err != nil {
+			return err
+		}
+		if _, err := s.call(ctx, "Input.dispatchKeyEvent", map[string]interface{}{
+			"type": "char", "key": ch, "text": ch, "unmodifiedText": ch,
+		}); err != nil {
+			return err
+		}
 	}
 	return nil
 }

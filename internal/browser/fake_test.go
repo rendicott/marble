@@ -21,9 +21,18 @@ type fakeProc struct {
 	pid    int
 	mu     sync.Mutex
 	killed bool
+	exited chan struct{}
 }
 
 func (p *fakeProc) PID() int { return p.pid }
+func (p *fakeProc) Exited() <-chan struct{} {
+	if p == nil || p.exited == nil {
+		c := make(chan struct{})
+		close(c)
+		return c
+	}
+	return p.exited
+}
 func (p *fakeProc) Kill() error {
 	if p == nil {
 		return nil
@@ -31,6 +40,13 @@ func (p *fakeProc) Kill() error {
 	p.mu.Lock()
 	p.killed = true
 	p.mu.Unlock()
+	select {
+	case <-p.Exited():
+	default:
+		if p.exited != nil {
+			close(p.exited)
+		}
+	}
 	return nil
 }
 func (p *fakeProc) wasKilled() bool {
@@ -67,6 +83,7 @@ type fakeChrome struct {
 	shotH     int
 	calls     []fakeCDPCall
 	typed     string
+	native    string
 	pages     []fakePage
 	activated string
 	nextID    int
@@ -189,6 +206,16 @@ func startFakeChrome(t *testing.T) *fakeChrome {
 						fc.typed = typed
 						fc.mu.Unlock()
 					}
+				case "Input.dispatchKeyEvent":
+					typ, _ := msg.Params["type"].(string)
+					if typ == "char" {
+						if ch, _ := msg.Params["text"].(string); ch != "" {
+							fc.mu.Lock()
+							fc.native += ch
+							fc.mu.Unlock()
+						}
+					}
+				case "Target.closeTarget":
 				case "Page.bringToFront":
 					fc.mu.Lock()
 					fc.activated = pageID
@@ -300,6 +327,8 @@ func (fc *fakeChrome) evalResultFor(pageID, expr string) string {
 	case strings.Contains(expr, "candidates"):
 		return `{"ok":true,"preview":"Save"}`
 	case strings.Contains(expr, "#identifierId"):
+		return "ok"
+	case strings.Contains(expr, "activeElement"):
 		return "ok"
 	case strings.Contains(expr, "querySelector"):
 		return `{"ok":true}`

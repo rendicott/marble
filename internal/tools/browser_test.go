@@ -12,6 +12,7 @@ func TestBrowserToolsRegistered(t *testing.T) {
 		"browser_ensure": false, "browser_tabs": false, "browser_open": false,
 		"browser_snapshot": false, "browser_act": false,
 		"browser_profile": false, "browser_handoff": false,
+		"browser_credentials": false,
 	}
 	for _, s := range allSpecs() {
 		if _, ok := want[s.Function.Name]; ok {
@@ -89,6 +90,9 @@ func TestBrowserTabAwarenessSpecs(t *testing.T) {
 			act = true
 			if _, ok := props["tab"]; !ok {
 				t.Fatal("browser_act missing tab")
+			}
+			if _, ok := props["mode"]; !ok {
+				t.Fatal("browser_act missing mode")
 			}
 		}
 	}

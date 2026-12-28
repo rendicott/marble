@@ -25,6 +25,11 @@ type p1FakeProc struct{ pid int }
 
 func (p *p1FakeProc) PID() int    { return p.pid }
 func (p *p1FakeProc) Kill() error { return nil }
+func (p *p1FakeProc) Exited() <-chan struct{} {
+	c := make(chan struct{})
+	close(c)
+	return c
+}
 
 type p1FakeChrome struct {
 	srv     *httptest.Server
@@ -108,6 +113,11 @@ func startP1FakeChrome(t *testing.T) *p1FakeChrome {
 					fc.url = u
 					fc.mu.Unlock()
 				}
+				if msg.Method == "Target.createTarget" {
+					result = map[string]interface{}{"targetId": "pm-1"}
+				}
+			case "Target.closeTarget":
+			case "Input.dispatchKeyEvent":
 			case "Network.getAllCookies":
 				result = map[string]interface{}{"cookies": []map[string]string{}}
 			case "Page.captureScreenshot":

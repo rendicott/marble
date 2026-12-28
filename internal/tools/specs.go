@@ -487,7 +487,8 @@ func allSpecs() []model.ToolSpec {
 			}),
 		spec("browser_act", "Local Chrome CDP. actions: click_button|click_text|open|click|type|press|eval|wait|set_input_files. "+
 			"Prefer click_button for labeled buttons; click_text for links/rows. wait: text=substring and/or target=CSS, x=timeout_ms. "+
-			"set_input_files: absolute workspace paths. Optional tab=<id> acts on that tab without changing the session active tab. "+
+			"set_input_files: absolute workspace paths. type mode=insert|native (default insert); native sends per-rune key events so Chrome password-save heuristics fire. "+
+			"Optional tab=<id> acts on that tab without changing the session active tab. "+
 			"On cdp timeout / not_found / ambiguous / bot_wall / auth_wall — STOP CDP retries; "+
 			"browser_snapshot, then browser_handoff if a human/Google/OTP step is needed. Never type a Google password. open_gmail/search_gmail stay peer-only.",
 			map[string]interface{}{
@@ -496,9 +497,26 @@ func allSpecs() []model.ToolSpec {
 					"action": map[string]interface{}{"type": "string", "description": "click_button|click_text|open|click|type|press|eval|wait|set_input_files"},
 					"target": map[string]interface{}{"type": "string"},
 					"text":   map[string]interface{}{"type": "string"},
+					"mode":   map[string]interface{}{"type": "string", "description": "type only: insert|native (default insert)"},
 					"x":      map[string]interface{}{"type": "integer"},
 					"y":      map[string]interface{}{"type": "integer"},
 					"tab":    map[string]interface{}{"type": "string", "description": "CDP tab/target id; empty = session active tab"},
+				},
+				"required": []string{"action"},
+			}),
+		spec("browser_credentials", "Managed-profile password vault. action=list|lookup|fill|store. "+
+			"list/lookup never return the secret. fill decrypts in-process and types with native key events (target selector or focused field). "+
+			"store writes origin+username+password and requires operator Accept (risk credential_write). "+
+			"Refuses system/attach profiles and public-suffix origins. Never echo password.",
+			map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"action":   map[string]interface{}{"type": "string", "description": "list|lookup|fill|store"},
+					"origin":   map[string]interface{}{"type": "string", "description": "https origin or host"},
+					"username": map[string]interface{}{"type": "string"},
+					"password": map[string]interface{}{"type": "string", "description": "store only; masked in transcript"},
+					"target":   map[string]interface{}{"type": "string", "description": "fill: CSS selector; empty = activeElement"},
+					"tab":      map[string]interface{}{"type": "string", "description": "CDP tab/target id; empty = session active tab"},
 				},
 				"required": []string{"action"},
 			}),

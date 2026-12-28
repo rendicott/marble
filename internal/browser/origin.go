@@ -108,3 +108,34 @@ func CheckAllowedOrigin(raw string, allowed []string) error {
 	}
 	return fmt.Errorf("origin %s://%s is not in allowed_origins", wantScheme, u.Host)
 }
+
+// publicSuffixes is a compact eTLD set used to refuse vault writes whose
+// origin is only a public suffix (ADR-0044 P3.4: "com", "co.uk").
+var publicSuffixes = map[string]struct{}{
+	"com": {}, "net": {}, "org": {}, "edu": {}, "gov": {}, "mil": {}, "int": {},
+	"io": {}, "co": {}, "ai": {}, "app": {}, "dev": {}, "info": {}, "biz": {},
+	"uk": {}, "au": {}, "nz": {}, "jp": {}, "kr": {}, "cn": {}, "in": {}, "br": {},
+	"de": {}, "fr": {}, "it": {}, "es": {}, "nl": {}, "se": {}, "no": {}, "fi": {},
+	"ca": {}, "us": {}, "ru": {}, "ch": {}, "at": {}, "be": {}, "pl": {}, "cz": {},
+	"co.uk": {}, "org.uk": {}, "ac.uk": {}, "gov.uk": {},
+	"com.au": {}, "net.au": {}, "org.au": {},
+	"co.nz": {}, "co.jp": {}, "com.br": {}, "co.in": {}, "com.cn": {},
+	"co.za": {}, "com.mx": {}, "com.ar": {},
+}
+
+// IsPublicSuffixOrigin reports whether origin is only a public suffix
+// (no registrable label), e.g. "com", "https://co.uk".
+func IsPublicSuffixOrigin(origin string) bool {
+	host := originHost(origin)
+	host = strings.TrimSuffix(host, ".")
+	if host == "" {
+		return true
+	}
+	if _, ok := publicSuffixes[host]; ok {
+		return true
+	}
+	if !strings.Contains(host, ".") {
+		return true
+	}
+	return false
+}

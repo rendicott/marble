@@ -25,6 +25,7 @@ type ActRequest struct {
 	Action string `json:"action"`
 	Target string `json:"target"`
 	Text   string `json:"text"`
+	Mode   string `json:"mode"`
 	X      int    `json:"x"`
 	Y      int    `json:"y"`
 }

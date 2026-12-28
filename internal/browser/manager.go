@@ -17,10 +17,13 @@ import (
 type Process interface {
 	PID() int
 	Kill() error
+	// Exited returns a channel closed when the process has been reaped.
+	Exited() <-chan struct{}
 }
 
 type execProcess struct {
-	cmd *exec.Cmd
+	cmd    *exec.Cmd
+	exited chan struct{}
 }
 
 func (p *execProcess) PID() int {
@@ -28,6 +31,15 @@ func (p *execProcess) PID() int {
 		return 0
 	}
 	return p.cmd.Process.Pid
+}
+
+func (p *execProcess) Exited() <-chan struct{} {
+	if p == nil || p.exited == nil {
+		c := make(chan struct{})
+		close(c)
+		return c
+	}
+	return p.exited
 }
 
 func (p *execProcess) Kill() error {
@@ -70,6 +82,9 @@ type Manager struct {
 	configPath string
 
 	Raise func() // optional window raise after headful relaunch; tests inject a no-op
+
+	// SafeStorage, if set, returns the Chrome OSCrypt password. Tests inject peanuts.
+	SafeStorage func() (secret string, fromKeyring bool, err error)
 
 	mu              sync.Mutex
 	cmd             Process
@@ -206,8 +221,9 @@ func (m *Manager) launch(ctx context.Context, binary string, args []string) (Pro
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	go func() { _ = cmd.Wait() }()
-	return &execProcess{cmd: cmd}, nil
+	proc := &execProcess{cmd: cmd, exited: make(chan struct{})}
+	go func() { _ = cmd.Wait(); close(proc.exited) }()
+	return proc, nil
 }
 
 func (m *Manager) resolveProfile(name string) (string, Profile, string, error) {
@@ -1043,6 +1059,33 @@ func (m *Manager) UserDataDir() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.userDir
+}
+
+// Shutdown stops a Chrome process this manager launched. Attach-only sessions
+// are left running. The profile directory is not wiped.
+func (m *Manager) Shutdown() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.attachedOnly {
+		return
+	}
+	if m.owned && m.cmd != nil {
+		_ = m.cmd.Kill()
+		// Block until the reaper closes Exited so a following Login Data
+		// write cannot race Chrome's shutdown flush.
+		select {
+		case <-m.cmd.Exited():
+		case <-time.After(5 * time.Second):
+		}
+	}
+	m.cmd = nil
+	m.owned = false
+	m.endpoint = ""
+	m.runningHeadless = false
+	m.resetTabStateLocked()
 }
 
 // CurrentProfile is the last ensured profile name.

@@ -218,7 +218,45 @@ func (r *Registry) ExecuteObserved(name, argsJSON string, tc *TurnContext) Obser
 	obs := r.executeObserved(name, argsJSON, tc)
 	obs.Text = config.ScrubSecrets(obs.Text)
 	obs.Text = browser.ScrubResult(obs.Text)
+	obs.Text = redactPasswordArgFromText(argsJSON, obs.Text)
+	if obs.Err != nil {
+		obs.Err = fmt.Errorf("%s", redactPasswordArgFromText(argsJSON, obs.Err.Error()))
+	}
 	return obs
+}
+
+// RedactPasswordArgs replaces a password field in tool-args JSON with
+// [redacted:password] so transcripts and tool_log never keep the secret.
+func RedactPasswordArgs(argsJSON string) string {
+	argsJSON = strings.TrimSpace(argsJSON)
+	if argsJSON == "" {
+		return argsJSON
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal([]byte(argsJSON), &m); err != nil {
+		return argsJSON
+	}
+	if _, ok := m["password"]; !ok {
+		return argsJSON
+	}
+	m["password"] = "[redacted:password]"
+	b, err := json.Marshal(m)
+	if err != nil {
+		return argsJSON
+	}
+	return string(b)
+}
+
+func redactPasswordArgFromText(argsJSON, text string) string {
+	var m map[string]interface{}
+	if err := json.Unmarshal([]byte(argsJSON), &m); err != nil {
+		return text
+	}
+	pw, _ := m["password"].(string)
+	if pw == "" || text == "" {
+		return text
+	}
+	return strings.ReplaceAll(text, pw, "[redacted:password]")
 }
 
 func (r *Registry) executeObserved(name, argsJSON string, tc *TurnContext) ObservedTool {
@@ -389,6 +427,8 @@ func (r *Registry) executeObserved(name, argsJSON string, tc *TurnContext) Obser
 		out, err = r.browserProfile(argsJSON, tc)
 	case "browser_handoff":
 		out, err = r.browserHandoff(argsJSON, tc)
+	case "browser_credentials":
+		out, err = r.browserCredentials(argsJSON, tc)
 	case "computer_confirm":
 		out, err = r.computerConfirm(argsJSON, tc)
 	case "computer_stop":

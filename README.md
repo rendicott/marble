@@ -4,6 +4,12 @@
 
 > **MVP status.** Marble is intentionally minimal. A process-wide CLI model is always available as fallback; additional models live in a **Settings catalog** (per-session + optional cron pin). Optional **Google OAuth** allowlist (shared full-admin sessions) and a **single writer** per memory directory. Expect sharp edges; design decisions live in [`adr/`](adr/).
 
+## What's new in v0.4.52
+
+Highlights since **[v0.4.51](https://github.com/rendicott/marble/releases/tag/v0.4.51)**. No schema change. `marble.db` stays at schema **v17**, the memory index at **v2**.
+
+- **ADR-0044 P3 — credential sync**: new `browser_credentials` tool (`list|lookup|fill|store`) over the managed profile's Chrome vault. `store` is confirm-gated (`credential_write`) and writes `Login Data` (OSCrypt via D-Bus keyring, `peanuts` fallback, `scheme=1` form creds) so Google Password Manager syncs the change to every device. `fill` decrypts in-process and types with native key events — the secret never enters the transcript. `browser_act type` gains `mode:"native"` so Chrome's save-password heuristics fire. `password` args are redacted in transcripts, events, and `tool_log`.
+
 ## What's new in v0.4.51
 
 Highlights since **[v0.4.50](https://github.com/rendicott/marble/releases/tag/v0.4.50)**. No schema change. `marble.db` stays at schema **v17**, the memory index at **v2**.

@@ -309,6 +309,44 @@ Confirm plumbing for P1: a harness-owned pending-confirm map (id, session, promp
 
 P0 is useful without P1 for already-public pages and for profiles the operator signed into by launching Chrome themselves. P1 is required before claiming “can actually log in with a Google account.”
 
+**P3 — credential sync: the agent can change a password on the operator’s behalf and the vault follows** — **proposed 2026-12-28**
+
+Motivation: during a MyTime password reset the agent filled the form with a scripted value setter (`HTMLInputElement.value` + input events). Chrome’s password-capture heuristics never fired, so the new credential did not enter the Google Password Manager vault and did not sync to the operator’s devices. The agent “knows” a password only via the transcript — the worst place for it. P3 makes the managed profile’s vault the single source of truth for web credentials the agent reads or rotates.
+
+### P3.1 `browser_credentials` tool
+
+| Action | Behavior | Result echoes |
+|--------|----------|---------------|
+| `list` | Enumerate vault entries for the resolved managed profile (origin, username, changed_at). | origin + username only; never the secret. |
+| `lookup` | One entry by `origin` (+ optional `username`). | `password_present: bool`, username, times; **never** the secret. |
+| `fill` | Read the secret inside the harness process and type it into the focused field of the active tab (or `target=` selector) using native key events. | `filled: true`, field selector, origin. The secret never appears in the tool result, the transcript, or logs. |
+| `store` | Add/update `origin + username + password` in the profile vault. | origin + username + `synced_via`. Refuses system/attach profiles. |
+
+Gates and rails:
+- `store` requires `computer_confirm`-style Accept (new local risk class `credential_write`) — an agent cannot silently mint vault entries.
+- `fill` is allowed unattended (it moves a secret into a page the operator already navigated to) but is logged in `tool_log` with origin/username only.
+- Thrash: repeated `fill` failures on the same origin escalate like auth streaks; `list`/`lookup` are cheap and uncapped.
+- Redaction: `password` is a masked arg name in `registry.Execute` scrubbing (same class as Settings → Secrets), so a model that pastes a secret into an arg still gets it masked in the transcript.
+
+### P3.2 Vault write path (Linux managed profile)
+
+Priority order, first that works:
+1. **CDP to `chrome://password-manager/passwords`** — add/edit through the page’s own UI when the target is attachable (WebUI pages that permit CDP differ from `chrome://settings`; probe at implementation time).
+2. **Direct `Login Data` write** — Chrome stopped (manager shutdown), SQLite upsert into `logins` via `modernc.org/sqlite`, secret encrypted with the profile’s OS keyring key (`Chrome Safe Storage` via D-Bus Secret API; legacy fallback key `peanuts`, version tag `v10`/`v11` accordingly), Chrome restarted. Sync uploads on next start.
+3. **Capture-by-typing** — see P3.3: perform the site’s own save prompt. If neither write path works, `store` returns `unsupported` with that hint.
+
+Read path (`fill`/`list`/`lookup`): same decryption key; when Chrome is running, copy `Login Data` to a temp file first (SQLite WAL lock).
+
+### P3.3 Native typing mode
+
+`browser_act action=type` gains `mode: "insert"|"native"` (default `insert`). `native` dispatches `Input.dispatchKeyEvent` `rawKeyDown`+`char` per rune instead of `Input.insertText`, so Chrome’s form heuristics — including password save/update bubbles — fire as they do for a human. The password-reset flow in skills becomes: type new password natively into both fields → submit → Chrome offers “Update password?” → `browser_credentials store` (or the human accepts the bubble). `mode=native` is also what `fill` uses under the hood.
+
+### P3.4 Security delta to §5
+
+- The managed profile’s vault becomes agent-writable **only** behind the `credential_write` confirm; system/attach profiles stay read-refused.
+- Secrets in flight: harness-process memory only. Never a tool arg value in a result, never in `tool_log`, never in sinks (registry scrub covers results; sinks mirror results).
+- New risk: agent stores attacker-chosen origin (typosquat) → confirm card shows the exact origin string; `store` refuses origins that are public suffixes (`com`, `co.uk`).
+
 ## Alternatives considered
 
 | Alternative | Why not as the v1 design |
@@ -337,3 +375,6 @@ P0 is useful without P1 for already-public pages and for profiles the operator s
 | 2026-12-27 | **Proposed** — first-class local Chrome/CDP tools; persistent non-default profile; human Google login handoff; `$MEMORY/browser.json` + Settings → Browser; split `browser_*` tools sharing peer act vocabulary and ADR-0022 rails; loopback CDP; P0–P2. |
 | 2026-12-27 | **Accepted** — P0, P1, and P2 implemented: shared `browser.Driver`, peer snapshot/act/auth-wall reuse, `chrome://inspect` attach, attach-mode handoff without relaunch. |
 | 2026-12-27 | Settings → Browser: per-profile **Log out** (`POST` action `logout`) and default-profile switcher (`PUT` `{default_profile}`); session override shown and wins over the default. |
+| 2026-12-28 | Popup tabs first-class (v0.4.51): `window.open` targets auto-activate; `browser_tabs activate=`; `tab=` pinning on snapshot/act/open; per-session active-tab state. |
+| 2026-12-28 | **P3 proposed** — `browser_credentials` (list/lookup/fill/store, confirm-gated writes, transcript-safe secrets), vault write paths, native typing mode for Chrome capture heuristics. Motivated by MyTime reset not syncing to the vault. |
+| 2026-12-28 | **P3 implemented** — `browser_credentials` tool; `vault.go` Login Data backend (keyring/peanuts OSCrypt, `scheme=1` PASSWORD_FORM upserts, temp-copy reads while Chrome runs); `Manager.Shutdown` + restart around writes; native typing (`mode:"native"`); `RedactPasswordArgs` wired into loop/tool_log/results. The CDP password-manager path is a probe that falls through to the SQLite write (WebUI add via CDP unreliable). |

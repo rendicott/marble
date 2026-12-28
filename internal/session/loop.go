@@ -753,7 +753,8 @@ func (r *Runner) runTurn(s *Session) {
 				}
 
 				name := call.Function.Name
-				args := call.Function.Arguments
+				rawArgs := call.Function.Arguments
+				args := tools.RedactPasswordArgs(rawArgs)
 				s.setPhase("running_tool")
 				s.setCurrentTool(call.ID, name, args, "start")
 				s.appendStep(TurnStep{
@@ -773,7 +774,7 @@ func (r *Runner) runTurn(s *Session) {
 					r.Reg.logEvent(s, "tool_call", "assistant", "", name, call.ID, args, nil, nil, nil, nil, nil, "", "")
 				}
 
-				toolResult := r.observeTool(s, name, call.ID, args, tc)
+				toolResult := r.observeTool(s, name, call.ID, rawArgs, tc)
 
 				s.finishCurrentTool(toolResult)
 				s.appendStep(TurnStep{
@@ -1441,7 +1442,7 @@ func (r *Runner) completeOpenToolCalls(s *Session, calls []model.ToolCall, from 
 		})
 		s.publish(Event{
 			Type: "tool",
-			Tool: &ToolInfo{ID: call.ID, Name: name, Args: call.Function.Arguments, Result: result, Phase: "result"},
+			Tool: &ToolInfo{ID: call.ID, Name: name, Args: tools.RedactPasswordArgs(call.Function.Arguments), Result: result, Phase: "result"},
 		})
 		s.publishTurnProgress()
 		if r.Reg != nil {

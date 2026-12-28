@@ -249,7 +249,12 @@ func (r *Registry) browserAct(argsJSON string, tc *TurnContext) (string, error) 
 	if drv == nil {
 		return "", fmt.Errorf("browser not configured")
 	}
-	out, err := drv.Act(ctx, args.Action, args.Target, args.Text, args.X, args.Y)
+	var out string
+	if r.Browser != nil {
+		out, err = r.Browser.ActMode(ctx, args.Action, args.Target, args.Text, args.Mode, args.X, args.Y)
+	} else {
+		out, err = drv.Act(ctx, args.Action, args.Target, args.Text, args.X, args.Y)
+	}
 	if err != nil {
 		return "", steerLocalBrowser(err)
 	}
@@ -519,5 +524,171 @@ func (r *Registry) browserHandoff(argsJSON string, tc *TurnContext) (string, err
 		out["hint"] = "Accepted, but the snapshot still looks like an auth wall. Snapshot again or call browser_handoff if the human step is unfinished."
 	}
 	b, _ := json.Marshal(out)
+	return string(b), nil
+}
+
+const defaultCredentialConfirmTimeout = 120 * time.Second
+
+func (r *Registry) credentialConfirmTimeout() time.Duration {
+	if r != nil && r.HandoffTimeout > 0 {
+		return r.HandoffTimeout
+	}
+	return defaultCredentialConfirmTimeout
+}
+
+func (r *Registry) browserCredentials(argsJSON string, tc *TurnContext) (string, error) {
+	if err := r.browserReady(); err != nil {
+		return "", err
+	}
+	var args struct {
+		Action   string `json:"action"`
+		Origin   string `json:"origin"`
+		Username string `json:"username"`
+		Password string `json:"password"`
+		Target   string `json:"target"`
+		Tab      string `json:"tab"`
+	}
+	if err := parseArgs(argsJSON, &args); err != nil {
+		return "", err
+	}
+	action := strings.ToLower(strings.TrimSpace(args.Action))
+	sid := ""
+	if tc != nil {
+		sid = tc.SessionID
+	}
+	profile := r.sessionBrowserProfile(sid)
+	if profile == "" && r.Browser != nil {
+		profile = r.Browser.CurrentProfile()
+	}
+
+	switch action {
+	case "list":
+		res, err := r.Browser.ListCredentials(profile)
+		if err != nil {
+			return "", err
+		}
+		b, _ := json.MarshalIndent(res, "", "  ")
+		return string(b), nil
+	case "lookup":
+		if strings.TrimSpace(args.Origin) == "" {
+			return "", fmt.Errorf("origin required")
+		}
+		res, err := r.Browser.LookupCredential(profile, args.Origin, args.Username)
+		if err != nil {
+			return "", err
+		}
+		b, _ := json.MarshalIndent(res, "", "  ")
+		return string(b), nil
+	case "fill":
+		if strings.TrimSpace(args.Origin) == "" {
+			return "", fmt.Errorf("origin required")
+		}
+		ctx, cancel := r.browserCtx(tc)
+		defer cancel()
+		ctx = withOptionalTab(ctx, args.Tab)
+		res, err := r.Browser.FillCredential(ctx, profile, args.Origin, args.Username, args.Target)
+		if err != nil {
+			return "", steerLocalBrowser(err)
+		}
+		b, _ := json.MarshalIndent(res, "", "  ")
+		return string(b), nil
+	case "store":
+		return r.browserCredentialsStore(args.Origin, args.Username, args.Password, profile, tc)
+	default:
+		return "", fmt.Errorf("action must be list|lookup|fill|store")
+	}
+}
+
+func (r *Registry) browserCredentialsStore(origin, username, password, profile string, tc *TurnContext) (string, error) {
+	if strings.TrimSpace(origin) == "" {
+		return "", fmt.Errorf("origin required")
+	}
+	if strings.TrimSpace(username) == "" {
+		return "", fmt.Errorf("username required")
+	}
+	if password == "" {
+		return "", fmt.Errorf("password required")
+	}
+	if browser.IsPublicSuffixOrigin(origin) {
+		return "", fmt.Errorf("refusing public-suffix origin %q", origin)
+	}
+
+	sid := ""
+	if tc != nil {
+		sid = tc.SessionID
+	}
+	parent := context.Background()
+	if tc != nil && tc.Ctx != nil {
+		parent = tc.Ctx
+	}
+	timeout := r.credentialConfirmTimeout()
+	if sid != "" {
+		parent = browser.ContextWithSession(parent, sid)
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout+30*time.Second)
+	defer cancel()
+
+	confirmID := uuid.NewString()
+	expires := time.Now().Add(timeout)
+	harnessURL := ""
+	if r.PublicBaseURL != nil {
+		if base := strings.TrimRight(strings.TrimSpace(r.PublicBaseURL()), "/"); base != "" {
+			harnessURL = base + "/confirm/" + confirmID
+		}
+	}
+	prompt := fmt.Sprintf("Store browser credential\norigin: %s\nusername: %s\nprofile: %s", origin, username, profile)
+	store := r.confirmStore()
+	wait := store.Put(HarnessConfirm{
+		ID:        confirmID,
+		SessionID: sid,
+		Prompt:    prompt,
+		Risk:      "credential_write",
+		URL:       harnessURL,
+		Source:    "browser_credentials",
+		CreatedAt: time.Now(),
+		ExpiresAt: expires,
+	})
+	if tc != nil && tc.OnPeerConfirm != nil {
+		tc.OnPeerConfirm(map[string]interface{}{
+			"id":         confirmID,
+			"session_id": sid,
+			"prompt":     prompt,
+			"risk":       "credential_write",
+			"url":        harnessURL,
+			"expires_at": expires.UTC().Format(time.RFC3339),
+			"source":     "browser_credentials",
+		})
+	}
+
+	accepted := false
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case accepted = <-wait:
+	case <-timer.C:
+		accepted = false
+	case <-ctx.Done():
+		accepted = false
+	}
+	if !accepted {
+		out := map[string]interface{}{
+			"accepted":   false,
+			"ok":         false,
+			"confirm_id": confirmID,
+			"origin":     origin,
+			"username":   username,
+			"risk":       "credential_write",
+			"hint":       "Denied or timed out. Vault was not changed.",
+		}
+		b, _ := json.Marshal(out)
+		return string(b), nil
+	}
+
+	res, err := r.Browser.StoreCredential(ctx, sid, profile, origin, username, password)
+	password = ""
+	if err != nil {
+		return "", err
+	}
+	b, _ := json.MarshalIndent(res, "", "  ")
 	return string(b), nil
 }

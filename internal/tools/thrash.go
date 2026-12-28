@@ -170,6 +170,11 @@ func normalizeArgsForFingerprint(name, argsJSON string) string {
 	case "computer_browser_open", "browser_open":
 		u, _ := m["url"].(string)
 		return "open|" + strings.TrimSpace(u)
+	case "browser_credentials":
+		act, _ := m["action"].(string)
+		origin, _ := m["origin"].(string)
+		user, _ := m["username"].(string)
+		return strings.ToLower(strings.TrimSpace(act)) + "|" + strings.TrimSpace(origin) + "|" + strings.TrimSpace(user)
 	case "computer_screenshot":
 		// Different regions are different views, not repeats.
 		if reg, ok := m["region"]; ok {
@@ -348,7 +353,7 @@ func (r *Registry) preflightThrash(name, argsJSON string, tc *TurnContext) error
 	}
 
 	// Pending / stale computer_confirm cards must be Accept/Deny/Dismissed first.
-	if isComputerTool(name) && name != "computer_confirm" && name != "browser_handoff" && name != "computer_list" && name != "computer_bind" && name != "computer_stop" {
+	if isComputerTool(name) && name != "computer_confirm" && name != "browser_handoff" && name != "browser_credentials" && name != "computer_list" && name != "computer_bind" && name != "computer_stop" {
 		if r.ListPendingConfirms != nil && tc != nil {
 			pending := r.ListPendingConfirms(tc.SessionID)
 			if len(pending) == 0 {
