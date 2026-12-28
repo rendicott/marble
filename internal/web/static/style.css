@@ -1869,6 +1869,11 @@ a.icon-btn {
   vertical-align: top;
 }
 .settings-table input { width: 100%; }
+.settings-table th .field-label { white-space: nowrap; }
+.settings-table .settings-chip[data-tip],
+.settings-table [data-tip] { cursor: help; }
+.settings-pane h3 .tip,
+.settings-pane h4 .tip { margin-left: 0.35rem; }
 .settings-pane .hint {
   font-size: 0.78rem;
   color: var(--muted);
@@ -2294,6 +2299,20 @@ button.tip {
   color: var(--warn);
   border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
 }
+.br-discover-warn {
+  margin: 0.55rem 0 0;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--warn-edge);
+  border-radius: 8px;
+  background: var(--warn-fill);
+  color: var(--warn-text);
+  font-size: 0.82rem;
+  line-height: 1.4;
+}
+.br-discover-warn p { margin: 0.25rem 0; }
+.br-discover-warn p:first-child { margin-top: 0; }
+.br-discover-warn p:last-child { margin-bottom: 0; }
+.br-discover-warn[data-tip] { cursor: help; }
 .model-row-auth-hint {
   font-size: 0.78rem;
   margin-top: 0.35rem;

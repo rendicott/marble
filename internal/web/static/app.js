@@ -130,9 +130,10 @@
   let overageRescueHidden = false;
   let overageRescueInFlight = false;
   let turnExpanded = false;
-  // While a turn is live: user can "roll up" the card to free vertical space (esp. mobile).
-  // Expanded by default; only reset when turn_started_at changes (new turn).
-  let turnRolledUp = false;
+  // While a turn is live: card is rolled up by default; user can expand for detail.
+  // Reset to rolled-up on new turns / new session views; keep an explicit choice
+  // for the current turn (same turn_started_at) so polls/SSE do not fight the user.
+  let turnRolledUp = true;
   let turnRollKey = ""; // turn_started_at of the turn roll state applies to
   let turnTickTimer = null;
   let lastPlacedTurnStart = null; // re-place card after the user msg when a new turn starts
@@ -591,7 +592,7 @@
     if (!hasTurnContent(p)) {
       detachTurnCard();
       stopTurnTick();
-      turnRolledUp = false;
+      turnRolledUp = true;
       turnRollKey = "";
       applyTurnRollUI();
       if (p && p.phase === "context_overage") applyTurnPill(p);
@@ -603,7 +604,7 @@
     if (p.active) {
       if (key && key !== turnRollKey) {
         turnRollKey = key;
-        turnRolledUp = false; // expanded by default for each new turn
+        turnRolledUp = true; // rolled up by default for each new turn
       }
     } else {
       turnRolledUp = false;
@@ -3255,6 +3256,11 @@
     // Flush any in-progress live thinking for the previous session (store only)
     if (liveThinkSeg && activeId && activeId !== id) {
       liveThinkSeg = null;
+    }
+    // New session view: start the live turn card rolled up again.
+    if (activeId !== id) {
+      turnRolledUp = true;
+      turnRollKey = "";
     }
     activeId = id;
     if (!(opts && opts.keepOverageHidden)) overageRescueHidden = false;

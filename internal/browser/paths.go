@@ -127,4 +127,41 @@ func ensureManagedDir(dir string) error {
 	return os.Chmod(dir, 0o700)
 }
 
+// validProfileName rejects empty names and path separators / traversal.
+func validProfileName(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "." || name == ".." {
+		return fmt.Errorf("invalid profile name %q", name)
+	}
+	if strings.Contains(name, "..") || strings.ContainsAny(name, `/\`) {
+		return fmt.Errorf("invalid profile name %q", name)
+	}
+	if filepath.Base(name) != name {
+		return fmt.Errorf("invalid profile name %q", name)
+	}
+	return nil
+}
+
+// managedProfilesRoot is $MEMORY/browser/profiles.
+func managedProfilesRoot(memoryRoot string) string {
+	return filepath.Join(memoryRoot, "browser", "profiles")
+}
+
+// containedIn reports whether resolved dir is strictly inside root.
+func containedIn(root, dir string) bool {
+	root = resolvePath(root)
+	dir = resolvePath(dir)
+	if root == "" || dir == "" {
+		return false
+	}
+	rel, err := filepath.Rel(root, dir)
+	if err != nil {
+		return false
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return false
+	}
+	return true
+}
+
 func runtimeGOOS() string { return runtime.GOOS }

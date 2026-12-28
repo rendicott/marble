@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/rendicott/marble/internal/browser"
 )
+
+var cookieHeaderNameRE = regexp.MustCompile(`(?i)(?:set-)?cookie\s*:`)
 
 func (r *Registry) browserReady() error {
 	if r == nil || r.Browser == nil {
@@ -125,6 +128,10 @@ func (r *Registry) browserSnapshot(argsJSON string, tc *TurnContext) (string, er
 	if err := r.browserReady(); err != nil {
 		return "", err
 	}
+	var args struct {
+		AttachScreenshot bool `json:"attach_screenshot"`
+	}
+	_ = parseArgs(argsJSON, &args)
 	ctx, cancel := r.browserCtx(tc)
 	defer cancel()
 	drv := r.browserDriver()
@@ -139,7 +146,52 @@ func (r *Registry) browserSnapshot(argsJSON string, tc *TurnContext) (string, er
 		strings.Contains(text, "akam-sw") || strings.Contains(text, "bot_wall") {
 		text += "\n// NEXT: stop CDP retries; browser_snapshot again or report. Do not use computer_screenshot for the local browser."
 	}
-	return r.annotateAuthWall(ctx, text), nil
+	text = r.annotateAuthWall(ctx, text)
+	if !args.AttachScreenshot {
+		return text, nil
+	}
+	return r.attachBrowserScreenshot(ctx, tc, text)
+}
+
+func (r *Registry) attachBrowserScreenshot(ctx context.Context, tc *TurnContext, text string) (string, error) {
+	if r.Browser == nil {
+		return "", fmt.Errorf("browser not configured")
+	}
+	png, w, h, err := r.Browser.CaptureScreenshot(ctx)
+	if err != nil {
+		return "", steerLocalBrowser(err)
+	}
+	if r.StageChatAttachment == nil || tc == nil || strings.TrimSpace(tc.SessionID) == "" {
+		return "", fmt.Errorf("screenshot staging unavailable")
+	}
+	name := "browser-snapshot.png"
+	id, mime, kind, err := r.StageChatAttachment(tc.SessionID, name, png, "")
+	if err != nil {
+		return "", err
+	}
+	if tc.OnChatAttachment != nil {
+		tc.OnChatAttachment(Attachment{
+			Path: id, Name: name, Inline: true, Mime: mime, Size: int64(len(png)),
+		})
+	}
+	out := map[string]interface{}{
+		"snapshot":      jsonSafeBrowserSnapshot(text),
+		"attachment_id": id,
+		"screenshot":    map[string]interface{}{"w": w, "h": h},
+		"mime":          mime,
+		"kind":          kind,
+	}
+	b, _ := json.Marshal(out)
+	return string(b), nil
+}
+
+// jsonSafeBrowserSnapshot keeps cookie/storage redaction, then strips header
+// names that the line-oriented ScrubResult would otherwise match inside a
+// marshaled JSON object (JSON encodes snapshot newlines as \n, so one match
+// would consume the rest of the result).
+func jsonSafeBrowserSnapshot(s string) string {
+	s = browser.ScrubResult(s)
+	return cookieHeaderNameRE.ReplaceAllString(s, "[redacted:cookie]")
 }
 
 func (r *Registry) browserAct(argsJSON string, tc *TurnContext) (string, error) {

@@ -3,6 +3,7 @@ package browser
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -129,23 +130,131 @@ func raiseChromeWindow() {
 	}
 }
 
-// OpenForLogin starts the selected managed profile headful for a human sign-in.
-func (m *Manager) OpenForLogin(ctx context.Context, profile string) (EnsureResult, error) {
+// GoogleMailLoginURL is the operator login-helper start page (Gmail service).
+const GoogleMailLoginURL = "https://accounts.google.com/ServiceLogin?service=mail"
+
+// LoginOpenResult is Settings open_login: headful window plus URL/state for the UI.
+type LoginOpenResult struct {
+	EnsureResult
+	URL         string `json:"url"`
+	State       string `json:"state"`
+	EmailFilled bool   `json:"email_filled"`
+}
+
+// OpenForLogin starts the selected managed profile headful for a human sign-in,
+// opens the Google mail login page, and optionally types email into #identifierId.
+// It never types a password or continues past the identifier step.
+func (m *Manager) OpenForLogin(ctx context.Context, profile, email string) (LoginOpenResult, error) {
+	var zero LoginOpenResult
 	if m == nil || !m.Enabled() {
-		return EnsureResult{}, fmt.Errorf("browser disabled — enable via $MEMORY/browser.json")
+		return zero, fmt.Errorf("browser disabled — enable via $MEMORY/browser.json")
 	}
 	name, prof, _, err := m.resolveProfile(profile)
 	if err != nil {
-		return EnsureResult{}, err
+		return zero, err
 	}
+	var ensured EnsureResult
 	if m.ConfigSnapshot().Mode == ModeAttach {
-		return m.EnsureHeadful(ctx, "settings-login", name)
+		ensured, err = m.EnsureHeadful(ctx, "settings-login", name)
+	} else if strings.EqualFold(prof.Kind, KindSystem) {
+		return zero, fmt.Errorf("profile %q is system/attach-only on Chrome 136+ (default user-data dir cannot take --remote-debugging-port). Use a Marble-managed profile for login, or set mode=attach with a loopback attach_endpoint after enabling chrome://inspect/#remote-debugging", name)
+	} else {
+		ensured, err = m.EnsureHeadful(ctx, "settings-login", name)
 	}
-	if strings.EqualFold(prof.Kind, KindSystem) {
-		return EnsureResult{}, fmt.Errorf("profile %q is system/attach-only on Chrome 136+ (default user-data dir cannot take --remote-debugging-port). Use a Marble-managed profile for login, or set mode=attach with a loopback attach_endpoint after enabling chrome://inspect/#remote-debugging", name)
+	if err != nil {
+		return zero, err
 	}
-	return m.EnsureHeadful(ctx, "settings-login", name)
+
+	if _, err := m.requireReady(ctx); err != nil {
+		return zero, err
+	}
+	m.queue.Lock()
+	navErr := m.navigate(ctx, GoogleMailLoginURL)
+	m.queue.Unlock()
+	if navErr != nil {
+		return zero, navErr
+	}
+	m.setLastURL(GoogleMailLoginURL)
+
+	email = strings.TrimSpace(email)
+	filled := false
+	if email != "" {
+		filled, err = m.prefillGoogleEmail(ctx, email)
+		if err != nil {
+			return zero, err
+		}
+	}
+
+	pageURL := m.ActivePageURL(ctx)
+	if pageURL == "" {
+		pageURL = m.LastURL()
+	}
+	if pageURL == "" {
+		pageURL = GoogleMailLoginURL
+	}
+	return LoginOpenResult{
+		EnsureResult: ensured,
+		URL:          pageURL,
+		State:        "waiting_for_human",
+		EmailFilled:  filled,
+	}, nil
 }
+
+// prefillGoogleEmail focuses #identifierId and types email via CDP Input.insertText.
+// It stops after that; password, Next, and later challenges stay with the human.
+func (m *Manager) prefillGoogleEmail(ctx context.Context, email string) (bool, error) {
+	deadline := time.Now().Add(8 * time.Second)
+	var last error
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		found := false
+		m.queue.Lock()
+		err := m.withPage(ctx, func(s *cdpSession) error {
+			_, _ = s.call(ctx, "Runtime.enable", nil)
+			raw, err := s.call(ctx, "Runtime.evaluate", map[string]interface{}{
+				"expression": `(function(){
+  const el = document.querySelector('#identifierId');
+  if (!el) return 'not_found';
+  el.focus();
+  return 'ok';
+})()`,
+				"returnByValue": true,
+			})
+			if err != nil {
+				return err
+			}
+			var res struct {
+				Result struct {
+					Value string `json:"value"`
+				} `json:"result"`
+			}
+			_ = json.Unmarshal(raw, &res)
+			if res.Result.Value != "ok" {
+				return errIdentifierMissing
+			}
+			found = true
+			_, err = s.call(ctx, "Input.insertText", map[string]interface{}{"text": email})
+			return err
+		})
+		m.queue.Unlock()
+		if err == nil && found {
+			return true, nil
+		}
+		if err != nil && !errors.Is(err, errIdentifierMissing) {
+			last = err
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if last != nil {
+		return false, last
+	}
+	// Field never appeared (already signed in, or a later wall). Human finishes in the window.
+	return false, nil
+}
+
+var errIdentifierMissing = errors.New("identifier field not found")
 
 func (m *Manager) ownedProcess() bool {
 	if m == nil {
@@ -157,14 +266,18 @@ func (m *Manager) ownedProcess() bool {
 }
 
 // ProfileStatus is browser_profile action=status. Origins are hosts only.
+// Exists / CDPCapable / SignedInAccounts come from on-disk profile status.
 type ProfileStatus struct {
-	Profile       string   `json:"profile"`
-	Kind          string   `json:"kind"`
-	Label         string   `json:"label,omitempty"`
-	Headless      bool     `json:"headless"`
-	Running       bool     `json:"running"`
-	SignedIn      string   `json:"signed_in,omitempty"` // "unknown" when origins are not cheap
-	SignedInHosts []string `json:"signed_in_origins,omitempty"`
+	Profile          string   `json:"profile"`
+	Kind             string   `json:"kind"`
+	Label            string   `json:"label,omitempty"`
+	Headless         bool     `json:"headless"`
+	Running          bool     `json:"running"`
+	Exists           bool     `json:"exists"`
+	CDPCapable       bool     `json:"cdp_capable"`
+	SignedInAccounts []string `json:"signed_in_accounts,omitempty"`
+	SignedIn         string   `json:"signed_in,omitempty"` // "unknown" when origins are not cheap
+	SignedInHosts    []string `json:"signed_in_origins,omitempty"`
 }
 
 // ListProfiles returns configured profile names only.
@@ -200,12 +313,16 @@ func (m *Manager) StatusProfile(ctx context.Context, name string) (ProfileStatus
 	if err != nil {
 		return zero, err
 	}
+	disk := m.inspectProfile(resolved, prof)
 	st := ProfileStatus{
-		Profile:  resolved,
-		Kind:     prof.Kind,
-		Label:    prof.Label,
-		Headless: m.RunningHeadless(),
-		Running:  m.LastURL() != "" || m.endpointReady(),
+		Profile:          resolved,
+		Kind:             prof.Kind,
+		Label:            prof.Label,
+		Headless:         m.RunningHeadless(),
+		Running:          m.LastURL() != "" || m.endpointReady(),
+		Exists:           disk.Exists,
+		CDPCapable:       disk.CDPCapable,
+		SignedInAccounts: disk.SignedInAccounts,
 	}
 	hosts, err := m.signedInHosts(ctx)
 	if err != nil || hosts == nil {

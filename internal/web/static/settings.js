@@ -181,6 +181,84 @@
       'Environment for the child process only (stdio). Use ${VAR} placeholders. Example: {"TAVILY_API_KEY":"${TAVILY_API_KEY}"}',
     mcp_oauth:
       'HTTP servers that need OAuth sign-in (no API key). Connect opens the provider\'s authorization page; tokens are kept in $MEMORY/mcp-oauth.json (0600) and refreshed automatically. If your browser is on another device and lands on an unreachable 127.0.0.1 page, paste that page\'s full URL back here. Optional mcp.json "auth": {"CLIENT_ID","CLIENT_SECRET","scopes"} overrides dynamic client registration.',
+
+    // browser (ADR-0044)
+    br_section:
+      "Harness-host Chrome/Chromium with a persistent profile for local browser_* tools; open this tab when the agent needs JS pages or a signed-in session on this machine.",
+    br_config:
+      "Shows $MEMORY/browser.json (or --browser-config) and whether the local browser is on; check here after Save or when --browser-disable forces it off.",
+    br_forced:
+      "CLI --browser-disable hides browser_* tools and refuses Settings PUT; remove the flag and restart when you want this tab editable again.",
+    br_resolved:
+      "The Chrome/Chromium executable Marble will launch after discovery and any custom path; confirm this after Probe if tools fail to start Chrome.",
+    br_discover:
+      "Warns that no Chrome/Chromium was found on PATH or common install locations; install a browser or set a custom path before Probe or login.",
+    br_enabled:
+      "Turns local browser_* tools on for this harness; leave it off until Chrome is installed and you are ready for the agent to drive a profile.",
+    br_binary:
+      "Chooses auto-discover or a detected Chrome/Chromium path; change it when auto-discover picks the wrong install.",
+    br_binary_custom:
+      "Overrides the picker with an explicit Chrome/Chromium executable; fill this when discovery missed the binary you want.",
+    br_mode:
+      "launch starts a Marble-managed debug Chrome; attach connects to an already-running Chrome and is for daily-profile inspect, not unattended work.",
+    br_headless:
+      "When on, agent-driven Chrome runs without a window after the profile is already signed in; leave it off for Google login, which always forces headful.",
+    br_cdp_port:
+      "Loopback debugging port for launch mode (0 = ephemeral); change it only when you need a fixed 127.0.0.1 port.",
+    br_attach:
+      "Loopback CDP URL of an already-running Chrome; set this for mode=attach — Marble never launches this Chrome.",
+    br_default:
+      "The configured profile agent turns use when the session has no override; switch it when you want a different managed jar as the default.",
+    br_hidden_attach:
+      "System profiles that cannot take launch+CDP stay off this list until attach_endpoint is set; enable chrome://inspect attach if you need the daily Chrome.",
+    br_session_override:
+      "A session pin from browser_profile select wins over the default profile; change or clear it in that session when turns should follow the default again.",
+    br_signin:
+      "human_handoff is the only v1 policy: Google login is a human step in a headful window, never an agent-typed password.",
+    br_origins:
+      "One scheme+host per line that browser_open may visit; leave empty to allow any http(s) URL, or list hosts when the agent should stay on a small set of sites.",
+    br_profiles:
+      "Named Chrome user-data targets the agent may select; edit a row when you need a different managed directory or a labelled system/attach-only pointer.",
+    br_prof_name:
+      "Configured profile name the agent and default switcher use; this is the key in browser.json profiles.",
+    br_kind:
+      "managed is a Marble-owned --user-data-dir; system points at the daily User Data dir and is attach-only on Chrome 136+.",
+    br_kind_attach:
+      "This system profile cannot take launch+CDP against the default user-data directory on Chrome 136+; use a Marble-managed profile or attach.",
+    br_kind_default:
+      "This row is the current default_profile for sessions that have no override.",
+    br_accounts:
+      "Signed-in account emails Marble can see for this profile; check here after a human login or Log out.",
+    br_cdp:
+      "Whether this profile can be driven over loopback CDP with the current config; attach-only means launch is refused on Chrome 136+.",
+    br_cdp_yes:
+      "This profile can be driven over loopback CDP with the current config.",
+    br_cdp_attach:
+      "Launch+CDP is refused for this profile; use mode=attach with a loopback attach_endpoint, or pick a managed profile.",
+    br_cdp_missing:
+      "The resolved user-data directory is missing; fix the path or sign in after creating the managed profile.",
+    br_user_data_dir:
+      "Chrome --user-data-dir for this profile; leave empty for $MEMORY/browser/profiles/<name> (managed) or the platform default (system).",
+    br_profile_directory:
+      "Named Chrome profile inside that user-data dir, such as Default or Profile 1; change it when the jar you want is not Default.",
+    br_label:
+      "Human-readable name shown in Settings; edit it when you want a clearer description than the profile key.",
+    br_logout:
+      "Clears cookies and signed-in state for a managed profile; use it to reset that jar after a login you no longer want the agent to inherit.",
+    br_logout_system:
+      "System/attach-only profiles are the operator's own Chrome and cannot be logged out from Marble.",
+    br_login_helper:
+      "Opens the selected managed profile headful so you can finish Google sign-in by hand; use this before asking the agent to open Gmail or other Google pages.",
+    br_login_email:
+      "Optional identifier typed into Google's email field only; you still finish password, passkey, and 2FA in the Chrome window.",
+    br_login_start:
+      "Opens the selected managed profile headful at Google sign-in so you can complete the human login step.",
+    br_save:
+      "Writes the form to browser.json atomically; click after changing binary, mode, origins, or profile paths.",
+    br_probe:
+      "Runs --version on the resolved binary and checks loopback /json/version if CDP is already listening; use it to confirm Chrome is reachable.",
+    br_open_login:
+      "Starts headful Chrome on the selected managed profile so you can sign in; no CDP is required for this human step.",
   };
 
   const els = {
@@ -405,97 +483,190 @@
     }
   }
 
+  function currentSessionId() {
+    const m = String(location.pathname || "").match(/^\/s\/([^/]+)/);
+    return m ? decodeURIComponent(m[1]) : "";
+  }
+
   async function renderBrowserSection() {
     try {
-      const res = await api("/api/settings/browser");
+      const sid = currentSessionId();
+      const res = await api("/api/settings/browser" + (sid ? "?session=" + encodeURIComponent(sid) : ""));
       const cfg = res.config || {};
       const path = res.config_path || "—";
       const forced = !!res.forced_off;
       const discovered = res.discovered || [];
+      const discovery = res.discovery || {};
+      const searched = discovery.searched || [];
+      const discoveryFound = discovery.found !== false;
+      const attachSet = !!String(cfg.attach_endpoint || "").trim();
+      const customBin = String(cfg.binary || "").trim();
+      const noBinaryTip = "No Chrome/Chromium binary detected on this host";
+      const launchBlocked = !forced && !discoveryFound && !customBin && !attachSet;
+      const launchDisabled = forced || launchBlocked;
+      const launchTitle = launchBlocked ? ` title="${escapeAttr(noBinaryTip)}"` : "";
       const profiles = cfg.profiles || {};
       const names = Object.keys(profiles).sort();
+      const profileStatus = res.profile_status || {};
+      const status = res.status || {};
+      const sessionProfile = status.session_profile || "";
       const chip = cfg.enabled && !forced
-        ? `<span class="settings-chip ok">enabled</span>`
-        : `<span class="settings-chip muted">off</span>`;
+        ? `<span class="settings-chip ok" data-tip="${escapeAttr(TIPS.br_enabled)}" tabindex="0">enabled</span>`
+        : `<span class="settings-chip muted" data-tip="${escapeAttr(TIPS.br_enabled)}" tabindex="0">off</span>`;
+      const pathHits = searched.filter((h) => (h.kind || "") === "path").map((h) => h.target).filter(Boolean);
+      const absHits = searched.filter((h) => (h.kind || "") === "abs").map((h) => h.target).filter(Boolean);
+      let discoverNote = "";
+      if (!discoveryFound && attachSet) {
+        discoverNote = `<p class="hint" data-tip="${escapeAttr(TIPS.br_attach)}">Binary not needed while attach_endpoint is set ${tip("br_attach")}</p>`;
+      } else if (!discoveryFound) {
+        discoverNote = `<div class="br-discover-warn" role="status" data-tip="${escapeAttr(TIPS.br_discover)}">
+            <p><strong>No Chrome/Chromium binary detected on this host.</strong> ${tip("br_discover")}</p>
+            ${pathHits.length ? `<p>On PATH: ${escapeHtml(pathHits.join(", "))}</p>` : ""}
+            ${absHits.length ? `<p>Common install locations: ${escapeHtml(absHits.join(", "))}</p>` : ""}
+            <p>Install Chrome or Chromium, or set a custom binary path below. Probe, login, and other launch actions stay disabled until a binary is available.</p>
+          </div>`;
+      }
       const binOpts = [`<option value="">auto-discover</option>`]
         .concat(discovered.map((p) => `<option value="${escapeAttr(p)}" ${cfg.binary === p ? "selected" : ""}>${escapeHtml(p)}</option>`));
       if (cfg.binary && discovered.indexOf(cfg.binary) < 0) {
         binOpts.push(`<option value="${escapeAttr(cfg.binary)}" selected>${escapeHtml(cfg.binary)}</option>`);
       }
+      const diskOf = (name) => profileStatus[name] || {};
+      const cdpCapableOf = (name, p) => {
+        const st = diskOf(name);
+        if (typeof st.cdp_capable === "boolean") return st.cdp_capable;
+        const kind = (p && p.kind) || "managed";
+        return kind !== "system" || attachSet;
+      };
+      const cdpChip = (name) => {
+        const st = diskOf(name);
+        if (st.exists === false) return `<span class="settings-chip warn" data-tip="${escapeAttr(TIPS.br_cdp_missing)}" tabindex="0">not found</span>`;
+        if (st.cdp_capable) return `<span class="settings-chip ok" data-tip="${escapeAttr(TIPS.br_cdp_yes)}" tabindex="0">yes</span>`;
+        if (st.exists === true) return `<span class="settings-chip warn" data-tip="${escapeAttr(TIPS.br_cdp_attach)}" tabindex="0">attach-only</span>`;
+        return `<span class="settings-chip muted" data-tip="${escapeAttr(TIPS.br_cdp)}" tabindex="0">—</span>`;
+      };
+      const accountsCell = (name) => {
+        const emails = diskOf(name).signed_in_accounts;
+        const accTip = ` data-tip="${escapeAttr(TIPS.br_accounts)}" tabindex="0"`;
+        if (!Array.isArray(emails) || emails.length === 0) return `<span${accTip}>—</span>`;
+        return `<span${accTip}>${escapeHtml(emails.join(", "))}</span>`;
+      };
       const profileRows = names.map((name) => {
         const p = profiles[name] || {};
         const sys = (p.kind || "") === "system";
+        const logoutDisabled = forced || sys;
+        const logoutTitle = sys ? TIPS.br_logout_system : TIPS.br_logout;
         return `<tr>
-          <td><code>${escapeHtml(name)}</code>${sys ? ` <span class="settings-chip warn">attach-only</span>` : ""}</td>
-          <td>${escapeHtml(p.kind || "managed")}</td>
-          <td><input class="mono br-prof-dir" data-name="${escapeAttr(name)}" value="${escapeAttr(p.user_data_dir || "")}" ${forced ? "disabled" : ""} placeholder="${sys ? "platform default User Data" : "$MEMORY/browser/profiles/" + name}"/></td>
-          <td><input class="mono br-prof-pd" data-name="${escapeAttr(name)}" value="${escapeAttr(p.profile_directory || "Default")}" ${forced ? "disabled" : ""}/></td>
-          <td><input class="br-prof-label" data-name="${escapeAttr(name)}" value="${escapeAttr(p.label || "")}" ${forced ? "disabled" : ""}/></td>
+          <td><code data-tip="${escapeAttr(TIPS.br_prof_name)}" tabindex="0">${escapeHtml(name)}</code>${sys ? ` <span class="settings-chip warn" data-tip="${escapeAttr(TIPS.br_kind_attach)}" tabindex="0">attach-only</span>` : ""}${cfg.default_profile === name ? ` <span class="settings-chip ok" data-tip="${escapeAttr(TIPS.br_kind_default)}" tabindex="0">default</span>` : ""}</td>
+          <td><span data-tip="${escapeAttr(TIPS.br_kind)}" tabindex="0">${escapeHtml(p.kind || "managed")}</span></td>
+          <td>${accountsCell(name)}</td>
+          <td>${cdpChip(name)}</td>
+          <td><input class="mono br-prof-dir" data-name="${escapeAttr(name)}" value="${escapeAttr(p.user_data_dir || "")}" ${forced ? "disabled" : ""} placeholder="${sys ? "platform default User Data" : "$MEMORY/browser/profiles/" + name}" data-tip="${escapeAttr(TIPS.br_user_data_dir)}"/></td>
+          <td><input class="mono br-prof-pd" data-name="${escapeAttr(name)}" value="${escapeAttr(p.profile_directory || "Default")}" ${forced ? "disabled" : ""} data-tip="${escapeAttr(TIPS.br_profile_directory)}"/></td>
+          <td><input class="br-prof-label" data-name="${escapeAttr(name)}" value="${escapeAttr(p.label || "")}" ${forced ? "disabled" : ""} data-tip="${escapeAttr(TIPS.br_label)}"/></td>
+          <td><button type="button" class="icon-btn br-logout" data-name="${escapeAttr(name)}" ${logoutDisabled ? "disabled" : ""} title="${escapeAttr(logoutTitle)}" data-tip="${escapeAttr(logoutTitle)}">Log out</button></td>
         </tr>`;
       }).join("");
-      const defOpts = names.map((n) => `<option value="${escapeAttr(n)}" ${cfg.default_profile === n ? "selected" : ""}>${escapeHtml(n)}</option>`).join("");
+      const hiddenAttach = names.filter((n) => !cdpCapableOf(n, profiles[n]) && cfg.default_profile !== n);
+      const defNames = names.filter((n) => cdpCapableOf(n, profiles[n]) || cfg.default_profile === n);
+      const defOpts = defNames.map((n) => {
+        const p = profiles[n] || {};
+        const kind = p.kind || "managed";
+        const badge = cfg.default_profile === n ? " · default" : "";
+        return `<option value="${escapeAttr(n)}" ${cfg.default_profile === n ? "selected" : ""}>${escapeHtml(n)} (${escapeHtml(kind)})${badge}</option>`;
+      }).join("");
+      const hiddenHint = hiddenAttach.length
+        ? `<p class="hint" data-tip="${escapeAttr(TIPS.br_hidden_attach)}">${hiddenAttach.length} attach-only profile(s) hidden — usable only via attach endpoint ${tip("br_hidden_attach")}</p>`
+        : "";
+      const overrideHint = sessionProfile
+        ? `<p class="hint" data-tip="${escapeAttr(TIPS.br_session_override)}">Current session override pins <code>${escapeHtml(sessionProfile)}</code>. The session override wins over the default profile. ${tip("br_session_override")}</p>`
+        : `<p class="hint" data-tip="${escapeAttr(TIPS.br_session_override)}">No session profile override. Agent turns use the default profile unless <code>browser_profile</code> select pins one; a session override wins over the default. ${tip("br_session_override")}</p>`;
       els.pane.innerHTML = `
-        <h3>Local browser</h3>
-        <p class="hint">ADR-0044 Chrome/Chromium on this harness host. Google sign-in is a human step in a headful managed profile. System-kind profiles are <strong>attach-only</strong> because Chrome 136+ ignores <code>--remote-debugging-port</code> on the default user-data directory.</p>
+        <h3>Local browser ${tip("br_section")}</h3>
+        <p class="hint">Chrome/Chromium on this harness host. Google sign-in is a human step in a headful managed profile. System-kind profiles are <strong>attach-only</strong> because Chrome 136+ ignores <code>--remote-debugging-port</code> on the default user-data directory.</p>
         <div class="settings-group">
-          <p class="hint" style="margin-top:0"><strong>Config file:</strong> <code class="mono">${escapeHtml(path)}</code> ${chip}
-            ${forced ? " · <strong>forced off by --browser-disable</strong>" : ""}</p>
-          <p class="hint">Resolved binary: <code>${escapeHtml(res.resolved_bin || "(none)")}</code>
+          <p class="hint" style="margin-top:0"><strong>Config file:</strong> ${tip("br_config")} <code class="mono">${escapeHtml(path)}</code> ${chip}
+            ${forced ? ` · <strong data-tip="${escapeAttr(TIPS.br_forced)}" tabindex="0">forced off by --browser-disable</strong>` : ""}</p>
+          <p class="hint">Resolved binary: ${tip("br_resolved")} <code>${escapeHtml(res.resolved_bin || "(none)")}</code>
             ${res.version ? " · " + escapeHtml(res.version) : ""}</p>
+          ${discoverNote}
         </div>
         <div class="settings-group">
           <div class="settings-field">
-            <label><input type="checkbox" id="br-enabled" ${cfg.enabled ? "checked" : ""} ${forced ? "disabled" : ""}/> Enabled</label>
+            <label class="check-row"><input type="checkbox" id="br-enabled" ${cfg.enabled ? "checked" : ""} ${forced ? "disabled" : ""}/> ${labelWithTip("Enabled", "br_enabled")}</label>
           </div>
           <div class="settings-field">
-            <label>Binary</label>
-            <select id="br-binary-pick" ${forced ? "disabled" : ""}>${binOpts.join("")}</select>
-            <input type="text" id="br-binary" class="mono" value="${escapeAttr(cfg.binary || "")}" ${forced ? "disabled" : ""} placeholder="custom path (overrides picker if filled)"/>
+            <label>${labelWithTip("Binary", "br_binary")}</label>
+            <select id="br-binary-pick" ${forced ? "disabled" : ""} data-tip="${escapeAttr(TIPS.br_binary)}">${binOpts.join("")}</select>
+            <label for="br-binary">${labelWithTip("Custom binary path", "br_binary_custom")}</label>
+            <input type="text" id="br-binary" class="mono" value="${escapeAttr(cfg.binary || "")}" ${forced ? "disabled" : ""} placeholder="custom path (overrides picker if filled)" data-tip="${escapeAttr(TIPS.br_binary_custom)}"/>
           </div>
           <div class="settings-field">
-            <label>Mode</label>
-            <select id="br-mode" ${forced ? "disabled" : ""}>
+            <label>${labelWithTip("Mode", "br_mode")}</label>
+            <select id="br-mode" ${forced ? "disabled" : ""} data-tip="${escapeAttr(TIPS.br_mode)}">
               <option value="launch" ${cfg.mode !== "attach" ? "selected" : ""}>launch</option>
               <option value="attach" ${cfg.mode === "attach" ? "selected" : ""}>attach (chrome://inspect, daily profile)</option>
             </select>
           </div>
           <div class="settings-field">
-            <label><input type="checkbox" id="br-headless" ${cfg.headless ? "checked" : ""} ${forced ? "disabled" : ""}/> Headless (login handoff still forces headful)</label>
+            <label class="check-row"><input type="checkbox" id="br-headless" ${cfg.headless ? "checked" : ""} ${forced ? "disabled" : ""}/> ${labelWithTip("Headless (login handoff still forces headful)", "br_headless")}</label>
           </div>
           <div class="settings-field">
-            <label>CDP port (0 = ephemeral, loopback only)</label>
-            <input type="number" id="br-cdp-port" value="${escapeAttr(String(cfg.cdp_port || 0))}" ${forced ? "disabled" : ""}/>
+            <label>${labelWithTip("CDP port (0 = ephemeral, loopback only)", "br_cdp_port")}</label>
+            <input type="number" id="br-cdp-port" value="${escapeAttr(String(cfg.cdp_port || 0))}" ${forced ? "disabled" : ""} data-tip="${escapeAttr(TIPS.br_cdp_port)}"/>
           </div>
           <div class="settings-field">
-            <label>Attach endpoint (loopback only)</label>
-            <input type="text" id="br-attach" class="mono" value="${escapeAttr(cfg.attach_endpoint || "")}" ${forced ? "disabled" : ""} placeholder="http://127.0.0.1:9222"/>
+            <label>${labelWithTip("Attach endpoint (loopback only)", "br_attach")}</label>
+            <input type="text" id="br-attach" class="mono" value="${escapeAttr(cfg.attach_endpoint || "")}" ${forced ? "disabled" : ""} placeholder="http://127.0.0.1:9222" data-tip="${escapeAttr(TIPS.br_attach)}"/>
             <p class="hint">mode=attach connects to an already-running Chrome. Enable remote debugging at <code>chrome://inspect/#remote-debugging</code> and click Allow on each connection. Chrome 136+ refuses CDP on the default user-data directory unless inspect is on. Prefer a Marble-managed profile for unattended work.</p>
           </div>
           <div class="settings-field">
-            <label>Default profile</label>
-            <select id="br-default" ${forced ? "disabled" : ""}>${defOpts}</select>
+            <label>${labelWithTip("Switch configured profile", "br_default")}</label>
+            <select id="br-default" ${forced ? "disabled" : ""} data-tip="${escapeAttr(TIPS.br_default)}">${defOpts}</select>
+            ${hiddenHint}
+            ${overrideHint}
           </div>
           <div class="settings-field">
-            <label>Sign-in policy</label>
-            <input type="text" value="human_handoff" disabled/>
+            <label>${labelWithTip("Sign-in policy", "br_signin")}</label>
+            <input type="text" value="human_handoff" disabled data-tip="${escapeAttr(TIPS.br_signin)}"/>
           </div>
           <div class="settings-field">
-            <label>Allowed origins (one host per line; empty = any http(s))</label>
-            <textarea id="br-origins" rows="4" ${forced ? "disabled" : ""}>${escapeHtml((cfg.allowed_origins || []).join("\n"))}</textarea>
+            <label>${labelWithTip("Allowed origins (one host per line; empty = any http(s))", "br_origins")}</label>
+            <textarea id="br-origins" rows="4" ${forced ? "disabled" : ""} data-tip="${escapeAttr(TIPS.br_origins)}">${escapeHtml((cfg.allowed_origins || []).join("\n"))}</textarea>
           </div>
         </div>
         <div class="settings-group">
-          <h4>Profiles</h4>
+          <h4>Profiles ${tip("br_profiles")}</h4>
           <p class="hint">kind=system rows are attach-only on Chrome 136+: launch+CDP against the real User Data dir is refused. Sign in inside a Marble-managed profile instead.</p>
           <table class="settings-table">
-            <thead><tr><th>Name</th><th>Kind</th><th>User-data-dir</th><th>Profile directory</th><th>Label</th></tr></thead>
-            <tbody>${profileRows || `<tr><td colspan="5" class="hint">No profiles</td></tr>`}</tbody>
+            <thead><tr>
+              <th><span class="field-label">Name${tip("br_prof_name")}</span></th>
+              <th><span class="field-label">Kind${tip("br_kind")}</span></th>
+              <th><span class="field-label">Accounts${tip("br_accounts")}</span></th>
+              <th><span class="field-label">CDP${tip("br_cdp")}</span></th>
+              <th><span class="field-label">User-data-dir${tip("br_user_data_dir")}</span></th>
+              <th><span class="field-label">Profile directory${tip("br_profile_directory")}</span></th>
+              <th><span class="field-label">Label${tip("br_label")}</span></th>
+              <th><span class="field-label">${tip("br_logout")}</span></th>
+            </tr></thead>
+            <tbody>${profileRows || `<tr><td colspan="8" class="hint">No profiles</td></tr>`}</tbody>
           </table>
+          <p class="hint" id="br-logout-out"></p>
         </div>
         <div class="settings-group">
-          <button type="button" class="icon-btn" id="br-save" ${forced ? "disabled" : ""}>Save browser.json</button>
-          <button type="button" class="icon-btn" id="br-probe" ${forced ? "disabled" : ""}>Probe</button>
-          <button type="button" class="icon-btn" id="br-login" ${forced ? "disabled" : ""}>Open profile for login</button>
+          <h4>Login helper ${tip("br_login_helper")}</h4>
+          <p class="hint">Opens the managed profile headful at Google sign-in. If you enter an email it is typed into the identifier field only — you finish password, passkey, and 2FA in the Chrome window.</p>
+          <div class="settings-field">
+            <label>${labelWithTip("Email (optional)", "br_login_email")}</label>
+            <input type="email" id="br-login-email" class="mono" ${forced ? "disabled" : ""} placeholder="you@gmail.com" autocomplete="username" data-tip="${escapeAttr(TIPS.br_login_email)}"/>
+          </div>
+          <button type="button" class="icon-btn" id="br-login-start" ${launchDisabled ? "disabled" : ""}${launchTitle} data-tip="${escapeAttr(TIPS.br_login_start)}">Start login</button>
+          <p class="hint" id="br-login-out"></p>
+        </div>
+        <div class="settings-group">
+          <button type="button" class="icon-btn" id="br-save" ${forced ? "disabled" : ""} data-tip="${escapeAttr(TIPS.br_save)}">Save browser.json</button>
+          <button type="button" class="icon-btn" id="br-probe" ${launchDisabled ? "disabled" : ""}${launchTitle} data-tip="${escapeAttr(TIPS.br_probe)}">Probe</button>
+          <button type="button" class="icon-btn" id="br-login" ${launchDisabled ? "disabled" : ""}${launchTitle} data-tip="${escapeAttr(TIPS.br_open_login)}">Open profile for login</button>
           <p class="hint model-editor-err" id="br-err" hidden></p>
           <p class="hint" id="br-probe-out"></p>
         </div>
@@ -542,11 +713,50 @@
       };
       const pick = document.getElementById("br-binary-pick");
       const custom = document.getElementById("br-binary");
+      const attachEl = document.getElementById("br-attach");
+      const syncLaunchButtons = () => {
+        const typed = ((custom && custom.value) || "").trim();
+        const attachNow = ((attachEl && attachEl.value) || "").trim();
+        const blocked = !forced && !discoveryFound && !typed && !attachNow;
+        ["br-probe", "br-login", "br-login-start"].forEach((id) => {
+          const btn = document.getElementById(id);
+          if (!btn) return;
+          btn.disabled = forced || blocked;
+          if (blocked) btn.title = noBinaryTip;
+          else btn.removeAttribute("title");
+        });
+      };
       if (pick && custom) {
         pick.onchange = () => {
           custom.value = pick.value || "";
+          syncLaunchButtons();
         };
       }
+      if (custom) custom.addEventListener("input", syncLaunchButtons);
+      if (attachEl) attachEl.addEventListener("input", syncLaunchButtons);
+      const defSel = document.getElementById("br-default");
+      if (defSel) {
+        defSel.onchange = async () => {
+          try {
+            await api("/api/settings/browser", { method: "PUT", body: JSON.stringify({ default_profile: defSel.value }) });
+            flashBanner("Default profile set to " + defSel.value, false);
+            renderBrowserSection();
+          } catch (e) { showErr(e); }
+        };
+      }
+      els.pane.querySelectorAll(".br-logout").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const profile = btn.getAttribute("data-name") || "";
+          try {
+            const out = await api("/api/settings/browser", { method: "POST", body: JSON.stringify({ action: "logout", profile }) });
+            const cleared = (out.cleared || []).join(", ") || "nothing";
+            const el = document.getElementById("br-logout-out");
+            const msg = "Logged out " + profile + " · cleared " + cleared + (out.running ? " · Chrome stopped" : " · profile dir wiped");
+            if (el) el.textContent = msg;
+            flashBanner(msg, false);
+          } catch (e) { showErr(e); }
+        });
+      });
       const saveBtn = document.getElementById("br-save");
       if (saveBtn) {
         saveBtn.onclick = async () => {
@@ -563,7 +773,11 @@
           try {
             const out = await api("/api/settings/browser", { method: "POST", body: JSON.stringify({ action: "probe" }) });
             const el = document.getElementById("br-probe-out");
-            if (el) el.textContent = (out.version || "") + (out.binary ? " · " + out.binary : "") + (out.cdp_listening ? " · CDP listening" : "");
+            if (el) {
+              el.textContent = out.error
+                ? out.error
+                : ((out.version || "") + (out.binary ? " · " + out.binary : "") + (out.cdp_listening ? " · CDP listening" : ""));
+            }
           } catch (e) { showErr(e); }
         };
       }
@@ -574,6 +788,23 @@
             const profile = (document.getElementById("br-default") || {}).value || "marble";
             await api("/api/settings/browser", { method: "POST", body: JSON.stringify({ action: "open_login", profile }) });
             flashBanner("Opened profile for login", false);
+          } catch (e) { showErr(e); }
+        };
+      }
+      const startLoginBtn = document.getElementById("br-login-start");
+      if (startLoginBtn) {
+        startLoginBtn.onclick = async () => {
+          try {
+            const profile = (document.getElementById("br-default") || {}).value || "marble";
+            const email = ((document.getElementById("br-login-email") || {}).value || "").trim();
+            const out = await api("/api/settings/browser", { method: "POST", body: JSON.stringify({ action: "open_login", profile, email }) });
+            const host = out.host || location.hostname || "this host";
+            const url = out.url || "";
+            const state = out.state || "";
+            const el = document.getElementById("br-login-out");
+            const msg = "Complete it in the Chrome window on " + host + (url ? " · " + url : "") + (state ? " · " + state : "");
+            if (el) el.textContent = msg;
+            flashBanner(msg, false);
           } catch (e) { showErr(e); }
         };
       }

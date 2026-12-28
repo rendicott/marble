@@ -446,11 +446,16 @@ func allSpecs() []model.ToolSpec {
 				},
 				"required": []string{"url"},
 			}),
-		spec("browser_snapshot", "Page text snapshot of the active local tab (CDP). If result has snapshot error, cdp timeout, bot_wall/akam-sw, auth_wall, or empty text: stop CDP retries; snapshot again, browser_handoff on a Google/human wall, or report. Do not use computer_screenshot for the local browser.",
-			map[string]interface{}{"type": "object", "properties": map[string]interface{}{}}),
+		spec("browser_snapshot", "Page text snapshot of the active local tab (CDP). If result has snapshot error, cdp timeout, bot_wall/akam-sw, auth_wall, or empty text: stop CDP retries; snapshot again, browser_handoff on a Google/human wall, or report. Do not use computer_screenshot for the local browser. Optional attach_screenshot=true captures a viewport PNG and stages it as a durable chat attachment (attachment_id).",
+			map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"attach_screenshot": map[string]interface{}{"type": "boolean", "description": "If true, capture a viewport PNG after the text snapshot and stage it as a chat attachment. Default false."},
+				},
+			}),
 		spec("browser_profile", "List, inspect, or select a configured local browser profile. "+
 			"action=list|status|select. The agent cannot invent paths — names must already be in browser.json. "+
-			"status returns signed-in origins (host only), never cookie values.",
+			"status returns exists, cdp_capable, signed-in emails from Preferences, and signed-in origins (host only), never cookie values.",
 			map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{

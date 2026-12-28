@@ -187,7 +187,31 @@ func (c Config) Validate() error {
 			return err
 		}
 	}
+	name := strings.TrimSpace(c.DefaultProfile)
+	if name == "" {
+		return fmt.Errorf("browser: default_profile is required")
+	}
+	if _, ok := c.Profiles[name]; !ok {
+		return fmt.Errorf("browser: unknown default_profile %q", name)
+	}
 	return nil
+}
+
+// SetDefaultProfile updates default_profile after checking the name is configured.
+func (m *Manager) SetDefaultProfile(name string) error {
+	if m == nil {
+		return fmt.Errorf("browser unavailable")
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("default_profile is required")
+	}
+	cfg := m.ConfigSnapshot()
+	if _, ok := cfg.Profiles[name]; !ok {
+		return fmt.Errorf("unknown browser profile %q", name)
+	}
+	cfg.DefaultProfile = name
+	return m.ApplyConfig(cfg, true)
 }
 
 // Save writes cfg to path (mode 0600). Creates parent dir if needed.

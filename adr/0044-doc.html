@@ -145,7 +145,7 @@
 </tr>
 <tr>
 <td>HTTP</td>
-<td>Authenticated <code>GET/PUT /api/settings/browser</code>, following <code>handleTTSSettings</code> (<code>internal/api/tts.go:90</code>) and the <code>/api/settings/</code> switch (<code>internal/api/settings.go:39–42</code>).</td>
+<td>Authenticated <code>GET/PUT /api/settings/browser</code>, following <code>handleTTSSettings</code> (<code>internal/api/tts.go:90</code>) and the <code>/api/settings/</code> switch (<code>internal/api/settings.go:39–42</code>). POST actions: <code>probe</code>, <code>open_login</code>, <code>logout</code>. PUT may send the whole config or <code>{default_profile}</code> alone.</td>
 </tr>
 <tr>
 <td>UI</td>
@@ -239,7 +239,7 @@
 </tbody>
 </table>
 <p><code>browser_configure</code> is <strong>operator Settings / <code>browser.json</code> only</strong>. The agent may <code>browser_profile</code> <code>action=list|status|select</code> among configured names. Creating a system-profile pointer or changing <code>cdp_bind</code> is operator-only.</p>
-<p>Settings → Browser fields: Enabled; binary (auto + discovered list + custom path); mode launch/attach; headless; CDP port (<code>0</code> = ephemeral); attach endpoint; default profile; profile table (name, kind, user-data-dir, profile-directory, label); allowed origins (one host per line); sign-in policy (read-only <code>human_handoff</code> in v1); <strong>Open profile for login</strong> (starts headful Chrome on the selected managed profile, no CDP required for the human step); <strong>Probe</strong> (<code>--version</code> + loopback <code>/json/version</code> if already listening). Save writes <code>browser.json</code> atomically, same as TTS Save (<code>settings.js:368</code>).</p>
+<p>Settings → Browser fields: Enabled; binary (auto + discovered list + custom path); mode launch/attach; headless; CDP port (<code>0</code> = ephemeral); attach endpoint; default profile switcher (name + kind + default badge; PUT <code>default_profile</code>); session override note when the current session pins a profile (override wins); profile table (name, kind, user-data-dir, profile-directory, label) with a per-profile <strong>Log out</strong>; allowed origins (one host per line); sign-in policy (read-only <code>human_handoff</code> in v1); <strong>Open profile for login</strong> (starts headful Chrome on the selected managed profile, no CDP required for the human step); <strong>Probe</strong> (<code>--version</code> + loopback <code>/json/version</code> if already listening). Save writes <code>browser.json</code> atomically, same as TTS Save (<code>settings.js:368</code>). <strong>Log out</strong> is operator-only: managed profiles clear cookies/cache (CDP if Chrome is running, otherwise wipe <code>$MEMORY/browser/profiles/&lt;name&gt;</code> contents); system/attach-only profiles are refused.</p>
 <p><code>main</code> resolves the path next to TTS (<code>cmd/marble-harness/main.go:138</code>) and constructs <code>browser.Manager</code> before tools are registered.</p>
 <h3 id="3-tool-surface-split-tools-shared-act-vocabulary">3. Tool surface — split tools, shared act vocabulary</h3>
 <p><strong>Pick split tools</strong>, matching the peer: <code>computer_browser_ensure|tabs|open|snapshot|act</code> already exist, and ADR-0022 fingerprints, click-class lock, eval-mutate, wait budget, and bot-wall detection are keyed by <strong>tool name</strong> (<code>thrash.go:164–180,292–306,444–470,579–587</code>). One mega-<code>browser</code> tool would force every rail to unpack <code>action</code> twice and would diverge from the peer path P2 is meant to unify. <code>watch</code> is action-dispatched because it is one lifecycle (<code>specs.go</code> / ADR-0041); browser work is five different verbs.</p>
@@ -278,6 +278,10 @@
 <tr>
 <td><code>browser_handoff</code></td>
 <td>Login / human step. See §4.</td>
+</tr>
+<tr>
+<td>Settings <code>logout</code></td>
+<td>Operator POST <code>/api/settings/browser</code> <code>{action:logout, profile}</code>. Not an agent tool.</td>
 </tr>
 </tbody>
 </table>
@@ -563,6 +567,10 @@ spec(&quot;browser_handoff&quot;, &quot;Ask the operator to finish a human brows
 <tr>
 <td>2026-12-27</td>
 <td><strong>Accepted</strong> — P0, P1, and P2 implemented: shared <code>browser.Driver</code>, peer snapshot/act/auth-wall reuse, <code>chrome://inspect</code> attach, attach-mode handoff without relaunch.</td>
+</tr>
+<tr>
+<td>2026-12-27</td>
+<td>Settings → Browser: per-profile <strong>Log out</strong> (<code>POST</code> action <code>logout</code>) and default-profile switcher (<code>PUT</code> <code>{default_profile}</code>); session override shown and wins over the default.</td>
 </tr>
 </tbody>
 </table>

@@ -75,7 +75,7 @@ Follow `tts.json` / `sinks.json` / `mcp.json`:
 | Flag | `--browser-config` on `Config` / `ParseFlags`, empty → `$MEMORY/browser.json`. Same shape as `--tts-config` / `--sinks-config` / `--mcp-config` (`internal/config/config.go:67–73,153–158`). |
 | Kill switch | `--browser-disable`, same convention as `--tts-disable` (`config.go:72,157`). |
 | Resolve | `browser.ResolveConfigPath(explicit, memoryRoot)` copied from `tts.ResolveConfigPath` (`internal/tts/config.go:44–56`). |
-| HTTP | Authenticated `GET/PUT /api/settings/browser`, following `handleTTSSettings` (`internal/api/tts.go:90`) and the `/api/settings/` switch (`internal/api/settings.go:39–42`). |
+| HTTP | Authenticated `GET/PUT /api/settings/browser`, following `handleTTSSettings` (`internal/api/tts.go:90`) and the `/api/settings/` switch (`internal/api/settings.go:39–42`). POST actions: `probe`, `open_login`, `logout`. PUT may send the whole config or `{default_profile}` alone. |
 | UI | New Settings nav button `data-sec="browser"` beside TTS/Sinks (`internal/web/static/index.html:169–183`). Binary picker, profile picker, default profile, headless/headful, launch vs attach, CDP endpoint, allowed origins, sign-in policy. |
 | Export | Add `browser.json` to `bundleRootFiles` (`internal/state/export.go:23–25`). **Do not** export profile directories (cookie stores). |
 
@@ -132,7 +132,7 @@ Example `browser.json`:
 
 `browser_configure` is **operator Settings / `browser.json` only**. The agent may `browser_profile` `action=list|status|select` among configured names. Creating a system-profile pointer or changing `cdp_bind` is operator-only.
 
-Settings → Browser fields: Enabled; binary (auto + discovered list + custom path); mode launch/attach; headless; CDP port (`0` = ephemeral); attach endpoint; default profile; profile table (name, kind, user-data-dir, profile-directory, label); allowed origins (one host per line); sign-in policy (read-only `human_handoff` in v1); **Open profile for login** (starts headful Chrome on the selected managed profile, no CDP required for the human step); **Probe** (`--version` + loopback `/json/version` if already listening). Save writes `browser.json` atomically, same as TTS Save (`settings.js:368`).
+Settings → Browser fields: Enabled; binary (auto + discovered list + custom path); mode launch/attach; headless; CDP port (`0` = ephemeral); attach endpoint; default profile switcher (name + kind + default badge; PUT `default_profile`); session override note when the current session pins a profile (override wins); profile table (name, kind, user-data-dir, profile-directory, label) with a per-profile **Log out**; allowed origins (one host per line); sign-in policy (read-only `human_handoff` in v1); **Open profile for login** (starts headful Chrome on the selected managed profile, no CDP required for the human step); **Probe** (`--version` + loopback `/json/version` if already listening). Save writes `browser.json` atomically, same as TTS Save (`settings.js:368`). **Log out** is operator-only: managed profiles clear cookies/cache (CDP if Chrome is running, otherwise wipe `$MEMORY/browser/profiles/<name>` contents); system/attach-only profiles are refused.
 
 `main` resolves the path next to TTS (`cmd/marble-harness/main.go:138`) and constructs `browser.Manager` before tools are registered.
 
@@ -149,6 +149,7 @@ Settings → Browser fields: Enabled; binary (auto + discovered list + custom pa
 | `browser_act` | Same actions as peer: `click_button\|click_text\|open\|click\|type\|press\|eval\|wait\|set_input_files`. `open_gmail` / `search_gmail` stay peer-only. |
 | `browser_profile` | `list` / `status` / `select` (session override). No cookie dump. |
 | `browser_handoff` | Login / human step. See §4. |
+| Settings `logout` | Operator POST `/api/settings/browser` `{action:logout, profile}`. Not an agent tool. |
 
 Specs go in `allSpecs()` via `spec()` (`specs.go:5,766`). Dispatch is new `case` arms in `Registry.executeObserved` (`registry.go:200,344–353`). `Registry` gains `Browser *browser.Manager`, wired from `main` like `Watch` (`registry.go:112`). System prompt (`internal/session/session.go:283–288`) gains one local-browser paragraph: prefer `browser_*` on the harness host; `computer_browser_*` remains the peer path; Google walls → `browser_handoff`.
 
@@ -335,3 +336,4 @@ P0 is useful without P1 for already-public pages and for profiles the operator s
 |------|------|
 | 2026-12-27 | **Proposed** — first-class local Chrome/CDP tools; persistent non-default profile; human Google login handoff; `$MEMORY/browser.json` + Settings → Browser; split `browser_*` tools sharing peer act vocabulary and ADR-0022 rails; loopback CDP; P0–P2. |
 | 2026-12-27 | **Accepted** — P0, P1, and P2 implemented: shared `browser.Driver`, peer snapshot/act/auth-wall reuse, `chrome://inspect` attach, attach-mode handoff without relaunch. |
+| 2026-12-27 | Settings → Browser: per-profile **Log out** (`POST` action `logout`) and default-profile switcher (`PUT` `{default_profile}`); session override shown and wins over the default. |

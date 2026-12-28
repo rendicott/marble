@@ -1,10 +1,17 @@
 package tools
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -20,16 +27,27 @@ func (p *p1FakeProc) PID() int    { return p.pid }
 func (p *p1FakeProc) Kill() error { return nil }
 
 type p1FakeChrome struct {
-	srv   *httptest.Server
-	mu    sync.Mutex
-	url   string
-	title string
-	text  string
+	srv     *httptest.Server
+	mu      sync.Mutex
+	url     string
+	title   string
+	text    string
+	shotB64 string
+	shotW   int
+	shotH   int
+	methods []string
 }
 
 func startP1FakeChrome(t *testing.T) *p1FakeChrome {
 	t.Helper()
-	fc := &p1FakeChrome{url: "https://example.com/", title: "Example", text: "hello world"}
+	fc := &p1FakeChrome{url: "https://example.com/", title: "Example", text: "hello world", shotW: 2, shotH: 3}
+	img := image.NewRGBA(image.Rect(0, 0, fc.shotW, fc.shotH))
+	img.Set(0, 0, color.RGBA{R: 10, G: 20, B: 30, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	fc.shotB64 = base64.StdEncoding.EncodeToString(buf.Bytes())
 	mux := http.NewServeMux()
 	mux.HandleFunc("/json/version", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]string{
@@ -66,6 +84,9 @@ func startP1FakeChrome(t *testing.T) *p1FakeChrome {
 				continue
 			}
 			result := map[string]interface{}{}
+			fc.mu.Lock()
+			fc.methods = append(fc.methods, msg.Method)
+			fc.mu.Unlock()
 			switch msg.Method {
 			case "Runtime.evaluate":
 				expr, _ := msg.Params["expression"].(string)
@@ -89,6 +110,16 @@ func startP1FakeChrome(t *testing.T) *p1FakeChrome {
 				}
 			case "Network.getAllCookies":
 				result = map[string]interface{}{"cookies": []map[string]string{}}
+			case "Page.captureScreenshot":
+				if beyond, _ := msg.Params["captureBeyondViewport"].(bool); beyond {
+					t.Errorf("captureBeyondViewport must be false")
+				}
+				if fmt, _ := msg.Params["format"].(string); fmt != "" && fmt != "png" {
+					t.Errorf("screenshot format %q", fmt)
+				}
+				fc.mu.Lock()
+				result = map[string]interface{}{"data": fc.shotB64}
+				fc.mu.Unlock()
 			}
 			_ = conn.WriteJSON(map[string]interface{}{"id": msg.ID, "result": result})
 		}
@@ -253,6 +284,54 @@ func TestBrowserHandoffDenyAndTimeout(t *testing.T) {
 	}
 }
 
+func TestBrowserProfileStatusIncludesDiskInfo(t *testing.T) {
+	fc := startP1FakeChrome(t)
+	r := p1Registry(t, fc)
+	mem := r.Browser.MemoryRoot
+	dir := browser.ManagedProfileDir(mem, "marble")
+	prof := filepath.Join(dir, "Default")
+	if err := os.MkdirAll(prof, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prefs := []byte(`{"account_info":[{"email":"agent@example.com"}],"token":"SECRETTOKEN"}`)
+	if err := os.WriteFile(filepath.Join(prof, "Preferences"), prefs, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := r.Execute("browser_profile", `{"action":"status","profile":"marble"}`, &TurnContext{SessionID: "s"})
+	if strings.Contains(out, "error:") {
+		t.Fatal(out)
+	}
+	if strings.Contains(out, "SECRETTOKEN") {
+		t.Fatalf("secret leaked: %s", out)
+	}
+	var st map[string]interface{}
+	if err := json.Unmarshal([]byte(out), &st); err != nil {
+		t.Fatalf("status JSON: %v\n%s", err, out)
+	}
+	if st["exists"] != true {
+		t.Fatalf("exists %v", st["exists"])
+	}
+	if st["cdp_capable"] != true {
+		t.Fatalf("cdp_capable %v", st["cdp_capable"])
+	}
+	accounts, _ := st["signed_in_accounts"].([]interface{})
+	if len(accounts) != 1 || accounts[0] != "agent@example.com" {
+		t.Fatalf("accounts %v", st["signed_in_accounts"])
+	}
+
+	missing := r.Execute("browser_profile", `{"action":"status","profile":"daily-default"}`, &TurnContext{SessionID: "s"})
+	if strings.Contains(missing, "error:") {
+		t.Fatal(missing)
+	}
+	var daily map[string]interface{}
+	if err := json.Unmarshal([]byte(missing), &daily); err != nil {
+		t.Fatal(err)
+	}
+	if daily["cdp_capable"] != false {
+		t.Fatalf("system profile without attach should not be cdp_capable: %v", daily)
+	}
+}
+
 func TestBrowserProfileSelectRejectsUnknown(t *testing.T) {
 	fc := startP1FakeChrome(t)
 	r := p1Registry(t, fc)
@@ -316,5 +395,95 @@ func TestBrowserOpenAuthWallHint(t *testing.T) {
 	}
 	if !strings.Contains(snap, "bot_wall") {
 		t.Fatalf("bot_wall warning missing: %s", snap)
+	}
+}
+
+func TestBrowserSnapshotAttachScreenshotParam(t *testing.T) {
+	found := false
+	for _, s := range allSpecs() {
+		if s.Function.Name != "browser_snapshot" {
+			continue
+		}
+		found = true
+		props, _ := s.Function.Parameters["properties"].(map[string]interface{})
+		p, _ := props["attach_screenshot"].(map[string]interface{})
+		if p["type"] != "boolean" {
+			t.Fatalf("attach_screenshot schema %+v", p)
+		}
+	}
+	if !found {
+		t.Fatal("browser_snapshot missing from specs")
+	}
+
+	fc := startP1FakeChrome(t)
+	r := p1Registry(t, fc)
+	var stagedName string
+	var staged []byte
+	r.StageChatAttachment = func(sessionID, name string, data []byte, metaJSON string) (string, string, string, error) {
+		if sessionID != "sess-shot" {
+			t.Errorf("session %s", sessionID)
+		}
+		stagedName = name
+		staged = append([]byte{}, data...)
+		return "aabbccddeeff00112233445566778899", "image/png", "image", nil
+	}
+	tc := &TurnContext{SessionID: "sess-shot"}
+	if out := r.Execute("browser_ensure", `{}`, tc); strings.Contains(out, "error:") {
+		t.Fatal(out)
+	}
+
+	plain := r.Execute("browser_snapshot", `{}`, tc)
+	if strings.Contains(plain, `"attachment_id"`) {
+		t.Fatalf("default snapshot must stay text: %s", plain)
+	}
+	if stagedName != "" {
+		t.Fatal("default snapshot must not stage a screenshot")
+	}
+	fc.mu.Lock()
+	for _, m := range fc.methods {
+		if m == "Page.captureScreenshot" {
+			fc.mu.Unlock()
+			t.Fatal("default snapshot must not capture")
+		}
+	}
+	fc.mu.Unlock()
+
+	fc.mu.Lock()
+	fc.text = "hello world Set-Cookie: sid=supersecret; Path=/"
+	fc.mu.Unlock()
+	out := r.Execute("browser_snapshot", `{"attach_screenshot":true}`, tc)
+	if strings.HasPrefix(out, "error:") {
+		t.Fatal(out)
+	}
+	if stagedName != "browser-snapshot.png" || len(staged) < 8 {
+		t.Fatalf("staged name=%q bytes=%d", stagedName, len(staged))
+	}
+	if strings.Contains(out, "supersecret") {
+		t.Fatalf("cookie leaked: %s", out)
+	}
+	var obj map[string]interface{}
+	if err := json.Unmarshal([]byte(out), &obj); err != nil {
+		t.Fatalf("attach_screenshot result must be JSON: %v\n%s", err, out)
+	}
+	if obj["attachment_id"] != "aabbccddeeff00112233445566778899" {
+		t.Fatalf("attachment_id %v", obj["attachment_id"])
+	}
+	shot, _ := obj["screenshot"].(map[string]interface{})
+	if shot["w"] != float64(2) || shot["h"] != float64(3) {
+		t.Fatalf("screenshot dims %+v", shot)
+	}
+	if snap, _ := obj["snapshot"].(string); !strings.Contains(snap, "hello world") {
+		t.Fatalf("snapshot text missing: %v", obj["snapshot"])
+	}
+	fc.mu.Lock()
+	saw := false
+	for _, m := range fc.methods {
+		if m == "Page.captureScreenshot" {
+			saw = true
+		}
+	}
+	fc.mu.Unlock()
+	if !saw {
+		t.Fatal("expected Page.captureScreenshot")
 	}
 }

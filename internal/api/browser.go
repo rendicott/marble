@@ -3,7 +3,9 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -25,7 +27,7 @@ func (s *Server) browserManager() *browser.Manager {
 }
 
 // handleBrowserSettings serves GET/PUT /api/settings/browser (config + status).
-// POST runs operator actions: probe | open_login.
+// POST runs operator actions: probe | open_login | logout.
 func (s *Server) handleBrowserSettings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -52,16 +54,46 @@ func (s *Server) browserSettingsGet(w http.ResponseWriter, r *http.Request) {
 			cfg = loaded
 		}
 	}
-	bin, _ := browser.DiscoverBinary(cfg.Binary, nil, nil)
+	lookPath, stat := s.browserDiscoverFns()
+	bin, _ := browser.DiscoverBinary(cfg.Binary, lookPath, stat)
+	st := s.browserStatus(cfg, mgr)
+	profileStatus := s.browserProfileStatus(cfg, mgr)
+	if sid := strings.TrimSpace(r.URL.Query().Get("session")); sid != "" && s.Registry != nil {
+		if p, err := s.Registry.GetBrowserProfile(sid); err == nil && strings.TrimSpace(p) != "" {
+			st["session_profile"] = strings.TrimSpace(p)
+			st["session_id"] = sid
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"config":       cfg,
-		"config_path":  path,
-		"forced_off":   s.Cfg.BrowserDisable,
-		"discovered":   browser.DiscoverList(nil, nil),
-		"resolved_bin": bin,
-		"version":      browser.ProbeVersion(bin),
-		"status":       s.browserStatus(cfg, mgr),
+		"config":         cfg,
+		"config_path":    path,
+		"forced_off":     s.Cfg.BrowserDisable,
+		"discovered":     browser.DiscoverList(lookPath, stat),
+		"discovery":      browser.Discover(lookPath, stat),
+		"resolved_bin":   bin,
+		"version":        browser.ProbeVersion(bin),
+		"status":         st,
+		"profile_status": profileStatus,
 	})
+}
+
+func (s *Server) browserDiscoverFns() (func(string) (string, error), func(string) (os.FileInfo, error)) {
+	mgr := s.browserManager()
+	if mgr == nil {
+		return nil, nil
+	}
+	return mgr.LookPath, mgr.Stat
+}
+
+func (s *Server) browserProfileStatus(cfg browser.Config, mgr *browser.Manager) map[string]browser.ProfileDiskStatus {
+	if mgr != nil {
+		return mgr.InspectProfiles()
+	}
+	mem := ""
+	if s != nil {
+		mem = s.Cfg.Memory
+	}
+	return browser.InspectProfiles(cfg, mem, "", "", "", nil, nil)
 }
 
 func (s *Server) browserStatus(cfg browser.Config, mgr *browser.Manager) map[string]interface{} {
@@ -88,8 +120,40 @@ func (s *Server) browserSettingsPut(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "browser unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	_, hasProfiles := keys["profiles"]
+	_, hasEnabled := keys["enabled"]
+	if !hasProfiles && !hasEnabled {
+		if dpRaw, ok := keys["default_profile"]; ok {
+			var name string
+			if err := json.Unmarshal(dpRaw, &name); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			if err := mgr.SetDefaultProfile(name); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"ok":          true,
+				"config":      mgr.ConfigSnapshot(),
+				"config_path": mgr.ConfigPath(),
+				"status":      s.browserStatus(mgr.ConfigSnapshot(), mgr),
+			})
+			return
+		}
+	}
 	var body browser.Config
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.Unmarshal(raw, &body); err != nil {
 		http.Error(w, "bad json", http.StatusBadRequest)
 		return
 	}
@@ -118,6 +182,7 @@ func (s *Server) browserSettingsAction(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Action  string `json:"action"`
 		Profile string `json:"profile"`
+		Email   string `json:"email"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "bad json", http.StatusBadRequest)
@@ -126,7 +191,7 @@ func (s *Server) browserSettingsAction(w http.ResponseWriter, r *http.Request) {
 	switch strings.ToLower(strings.TrimSpace(body.Action)) {
 	case "probe":
 		cfg := mgr.ConfigSnapshot()
-		bin, err := browser.DiscoverBinary(cfg.Binary, nil, nil)
+		bin, err := browser.DiscoverBinary(cfg.Binary, mgr.LookPath, mgr.Stat)
 		out := map[string]interface{}{
 			"binary":  bin,
 			"version": browser.ProbeVersion(bin),
@@ -153,15 +218,32 @@ func (s *Server) browserSettingsAction(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, out)
 	case "open_login":
-		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 		defer cancel()
-		res, err := mgr.OpenForLogin(ctx, body.Profile)
+		res, err := mgr.OpenForLogin(ctx, body.Profile, body.Email)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "ensure": res})
+		host, _ := os.Hostname()
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"ok":           true,
+			"ensure":       res.EnsureResult,
+			"url":          res.URL,
+			"state":        res.State,
+			"email_filled": res.EmailFilled,
+			"host":         host,
+		})
+	case "logout":
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		res, err := mgr.Logout(ctx, body.Profile)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	default:
-		http.Error(w, "action must be probe or open_login", http.StatusBadRequest)
+		http.Error(w, "action must be probe, open_login, or logout", http.StatusBadRequest)
 	}
 }
