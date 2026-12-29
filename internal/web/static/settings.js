@@ -2,7 +2,7 @@
 (() => {
   const UI_PREFS_KEY = "marble.ui.prefs";
   const THEME_COOKIE = "marble_theme";
-  const THEME_IDS = ["dark", "light", "tan"];
+  const THEME_IDS = ["dark", "light", "tan", "midnight", "sepia", "oled"];
 
   function normalizeTheme(id) {
     return THEME_IDS.indexOf(id) >= 0 ? id : "dark";
@@ -24,7 +24,7 @@
   function applyTheme(id) {
     const v = normalizeTheme(id);
     document.documentElement.setAttribute("data-theme", v);
-    document.documentElement.style.colorScheme = v === "dark" ? "dark" : "light";
+    document.documentElement.style.colorScheme = (v === "dark" || v === "midnight" || v === "oled") ? "dark" : "light";
     writeThemeCookie(v);
   }
   function themeSwatchesHtml() {

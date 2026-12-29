@@ -9,9 +9,9 @@
       try {
         var m = document.cookie.match(/(?:^|; )marble_theme=([^;]*)/);
         var t = m ? decodeURIComponent(m[1]) : "dark";
-        if (t !== "dark" && t !== "light" && t !== "tan") t = "dark";
+        if (t !== "dark" && t !== "light" && t !== "tan" && t !== "midnight" && t !== "sepia" && t !== "oled") t = "dark";
         document.documentElement.setAttribute("data-theme", t);
-        document.documentElement.style.colorScheme = t === "dark" ? "dark" : "light";
+        document.documentElement.style.colorScheme = (t === "dark" || t === "midnight" || t === "oled") ? "dark" : "light";
       } catch (e) {}
     })();
   </script>

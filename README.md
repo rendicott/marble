@@ -4,6 +4,12 @@
 
 > **MVP status.** Marble is intentionally minimal. A process-wide CLI model is always available as fallback; additional models live in a **Settings catalog** (per-session + optional cron pin). Optional **Google OAuth** allowlist (shared full-admin sessions) and a **single writer** per memory directory. Expect sharp edges; design decisions live in [`adr/`](adr/).
 
+## What's new in v0.4.53
+
+Highlights since **[v0.4.52](https://github.com/rendicott/marble/releases/tag/v0.4.52)**. No schema change. `marble.db` stays at schema **v17**, the memory index at **v2**.
+
+- **Three new UI themes** (ADR-0032): Settings → UI now offers **midnight** (deep blue-violet dark, periwinkle/cyan accents), **sepia** (warm aged-paper light, rust-brown/umber accents), and **oled** (pure-black dark, minimal `#1f1f1f` borders, bright cyan/teal accents). Full token parity with the existing palettes, swatch previews in the picker, cookie whitelist extended, and the boot/settings scripts now classify midnight and oled as dark `color-scheme` so native scrollbars and form controls match.
+
 ## What's new in v0.4.52
 
 Highlights since **[v0.4.51](https://github.com/rendicott/marble/releases/tag/v0.4.51)**. No schema change. `marble.db` stays at schema **v17**, the memory index at **v2**.
