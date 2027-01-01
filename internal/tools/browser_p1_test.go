@@ -41,6 +41,7 @@ type p1FakeChrome struct {
 	shotW   int
 	shotH   int
 	methods []string
+	native  string
 }
 
 func startP1FakeChrome(t *testing.T) *p1FakeChrome {
@@ -102,11 +103,53 @@ func startP1FakeChrome(t *testing.T) *p1FakeChrome {
 						"title": fc.title, "url": fc.url, "text": fc.text, "buttons": []string{"Save"},
 					})
 					val = string(b)
+				} else if strings.Contains(expr, "autocomplete") && strings.Contains(expr, "querySelectorAll") {
+					u := fc.url
+					origin := u
+					if i := strings.Index(u, "://"); i >= 0 {
+						rest := u[i+3:]
+						host := rest
+						if j := strings.Index(rest, "/"); j >= 0 {
+							host = rest[:j]
+						}
+						origin = u[:i+3] + host
+					}
+					b, _ := json.Marshal(map[string]interface{}{
+						"origin": origin, "href": u, "active": "#cardnumber",
+						"fields": []map[string]string{
+							{"autocomplete": "cc-number", "name": "cardnumber", "id": "cardnumber", "selector": "#cardnumber"},
+							{"autocomplete": "cc-csc", "name": "cvc", "id": "cvc", "selector": "#cvc"},
+							{"autocomplete": "cc-exp", "name": "exp", "id": "exp", "selector": "#exp"},
+						},
+					})
+					val = string(b)
+				} else if strings.Contains(expr, "el.focus") {
+					val = "ok"
 				}
 				fc.mu.Unlock()
 				result = map[string]interface{}{
 					"result": map[string]interface{}{"type": "string", "value": val},
 				}
+			case "Page.getFrameTree":
+				fc.mu.Lock()
+				u := fc.url
+				fc.mu.Unlock()
+				origin := u
+				if i := strings.Index(u, "://"); i >= 0 {
+					rest := u[i+3:]
+					host := rest
+					if j := strings.Index(rest, "/"); j >= 0 {
+						host = rest[:j]
+					}
+					origin = u[:i+3] + host
+				}
+				result = map[string]interface{}{
+					"frameTree": map[string]interface{}{
+						"frame": map[string]interface{}{"id": "main", "url": u, "securityOrigin": origin},
+					},
+				}
+			case "Page.createIsolatedWorld":
+				result = map[string]interface{}{"executionContextId": 7}
 			case "Page.navigate", "Target.createTarget":
 				if u, _ := msg.Params["url"].(string); u != "" {
 					fc.mu.Lock()
@@ -118,6 +161,14 @@ func startP1FakeChrome(t *testing.T) *p1FakeChrome {
 				}
 			case "Target.closeTarget":
 			case "Input.dispatchKeyEvent":
+				typ, _ := msg.Params["type"].(string)
+				if typ == "char" {
+					if ch, _ := msg.Params["text"].(string); ch != "" {
+						fc.mu.Lock()
+						fc.native += ch
+						fc.mu.Unlock()
+					}
+				}
 			case "Network.getAllCookies":
 				result = map[string]interface{}{"cookies": []map[string]string{}}
 			case "Page.captureScreenshot":

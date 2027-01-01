@@ -184,6 +184,29 @@ func startFakeChrome(t *testing.T) *fakeChrome {
 					result = map[string]interface{}{
 						"result": map[string]interface{}{"type": "string", "value": val},
 					}
+				case "Page.getFrameTree":
+					fc.mu.Lock()
+					u := fc.url
+					fc.mu.Unlock()
+					origin := u
+					if i := strings.Index(u, "://"); i >= 0 {
+						rest := u[i+3:]
+						host := rest
+						if j := strings.Index(rest, "/"); j >= 0 {
+							host = rest[:j]
+						}
+						origin = u[:i+3] + host
+					}
+					result = map[string]interface{}{
+						"frameTree": map[string]interface{}{
+							"frame": map[string]interface{}{
+								"id": "main", "url": u, "securityOrigin": origin,
+							},
+						},
+					}
+				case "Page.createIsolatedWorld":
+					result = map[string]interface{}{"executionContextId": 7}
+				case "Page.enable", "Runtime.enable", "Target.setAutoAttach":
 				case "Page.navigate":
 					if u, _ := msg.Params["url"].(string); u != "" {
 						fc.mu.Lock()
@@ -330,7 +353,33 @@ func (fc *fakeChrome) evalResultFor(pageID, expr string) string {
 		return "ok"
 	case strings.Contains(expr, "activeElement"):
 		return "ok"
+	case strings.Contains(expr, "autocomplete") && strings.Contains(expr, "querySelectorAll"):
+		origin := url
+		if i := strings.Index(url, "://"); i >= 0 {
+			rest := url[i+3:]
+			host := rest
+			if j := strings.Index(rest, "/"); j >= 0 {
+				host = rest[:j]
+			}
+			origin = url[:i+3] + host
+		}
+		payload := map[string]interface{}{
+			"origin": origin,
+			"href":   url,
+			"active": "#cardnumber",
+			"fields": []map[string]string{
+				{"autocomplete": "cc-number", "name": "cardnumber", "id": "cardnumber", "selector": "#cardnumber"},
+				{"autocomplete": "cc-csc", "name": "cvc", "id": "cvc", "selector": "#cvc"},
+				{"autocomplete": "cc-exp", "name": "exp", "id": "exp", "selector": "#exp"},
+				{"autocomplete": "given-name", "name": "first", "id": "first", "selector": "#first"},
+			},
+		}
+		b, _ := json.Marshal(payload)
+		return string(b)
 	case strings.Contains(expr, "querySelector"):
+		if strings.Contains(expr, "not_found") || strings.Contains(expr, "el.focus") {
+			return "ok"
+		}
 		return `{"ok":true}`
 	default:
 		if fc.evalVal != "" {

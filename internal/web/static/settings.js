@@ -259,6 +259,44 @@
       "Runs --version on the resolved binary and checks loopback /json/version if CDP is already listening; use it to confirm Chrome is reachable.",
     br_open_login:
       "Starts headful Chrome on the selected managed profile so you can sign in; no CDP is required for this human step.",
+
+    pay_intro:
+      "Convenience-with-risk: Marble can type a saved card into a checkout. Prefer virtual / single-use cards. Marble checks WHERE the number goes, not WHAT the page will do with it — confirm every charge.",
+    pay_vault:
+      "PAN and CVV are encrypted with oscrypt (the same OS-keyring backend as browser_credentials) under keys payment:<id>:pan and payment:<id>:cvv. They are never SQLite columns and never shown again after save.",
+    pay_pan_hidden:
+      "The full card number is write-only. After save the UI shows brand + last4 and a stored ✓ vault chip. GET /api/settings/payment and payment_profiles list/get never return PAN, CVV, or ciphertext.",
+    pay_confirm:
+      "Before payment_fill types PAN or CVV, Marble raises an Accept/Deny card (risk=money): “Charge card •1234 (Visa) on <domain> — fill N payment fields?” Deny or timeout aborts with no keystrokes. Contact-only fills skip this gate.",
+    pay_allowlist:
+      "PAN/CVV may be typed only into a frame whose origin host is on this list (exact host or subdomain). A card field on any other origin — including the merchant page itself — aborts and reports that origin. Lookalikes such as js.stnipe.com do not match js.stripe.com.",
+    pay_allowlist_reset:
+      "Restore the shipped processor hosts (Stripe, PayPal, Braintree, Shift4, Adyen, Authorize.Net, Square, Worldpay, Checkout.com, Google Pay).",
+    pay_overlay:
+      "Name/email/phone/address may fill on the top site. A cross-origin iframe whose eTLD+1 differs from the top frame is refused so an overlay cannot harvest contact fields.",
+    pay_raw_post:
+      "Merchants that collect the card on their own origin (raw form POST, no processor iframe) are refused. Use browser_handoff and type the card yourself.",
+    pay_col_label: "Operator-facing name for this profile. Example: russell.",
+    pay_col_brand: "Card brand guessed from the PAN prefix at save time (Visa, Mastercard, …). The PAN itself is not stored in this table.",
+    pay_col_last4: "Last four digits only. Enough to pick a card; not enough to charge.",
+    pay_col_expiry: "Expiry metadata (MM/YY). Not a vault secret, still payment data.",
+    pay_col_updated: "When this profile’s metadata last changed.",
+    pay_id: "Slug id used by payment_fill profile=. Lowercase letter, then letters, digits, _ or -.",
+    pay_label: "Display name in this table.",
+    pay_holder: "Cardholder / contact name filled into cc-name, name, given-name, family-name.",
+    pay_email: "Email filled into autocomplete=email fields on the top site.",
+    pay_phone: "Phone filled into tel fields on the top site.",
+    pay_line1: "Billing street line 1.",
+    pay_line2: "Billing street line 2 (optional).",
+    pay_city: "Billing city.",
+    pay_region: "Billing state / region.",
+    pay_postal: "Billing postal / ZIP.",
+    pay_country: "Billing country.",
+    pay_pan: "Full card number. Password field. Sent once to the vault; never re-displayed. Leave blank on edit to keep the stored PAN.",
+    pay_cvv: "Card security code. Password field. Vaulted separately from the PAN. Leave blank on edit to keep the stored CVV.",
+    pay_expiry_field: "Expiry stored as metadata so payment_fill can type cc-exp without vaulting it.",
+    pay_save: "Writes metadata to SQLite and, if filled, PAN/CVV to the oscrypt vault.",
+    pay_delete: "Deletes the profile row and its vault entries.",
   };
 
   const els = {
@@ -486,6 +524,176 @@
   function currentSessionId() {
     const m = String(location.pathname || "").match(/^\/s\/([^/]+)/);
     return m ? decodeURIComponent(m[1]) : "";
+  }
+
+  async function renderPaymentsSection() {
+    try {
+      const res = await api("/api/settings/payment");
+      const profiles = res.profiles || [];
+      const allow = res.allowlist || [];
+      const rows = profiles
+        .map((p) => {
+          const brand = p.card_brand
+            ? `<span class="settings-chip" data-tip="${escapeAttr(TIPS.pay_col_brand)}" tabindex="0">${escapeHtml(p.card_brand)}</span>`
+            : `<span class="settings-chip muted" data-tip="${escapeAttr(TIPS.pay_col_brand)}" tabindex="0">contact-only</span>`;
+          const vault = p.pan_present
+            ? ` <span class="settings-chip ok" data-tip="${escapeAttr(TIPS.pay_vault)}" tabindex="0">stored ✓ vault</span>`
+            : "";
+          return `<tr>
+            <td><code data-tip="${escapeAttr(TIPS.pay_id)}" tabindex="0">${escapeHtml(p.id || "")}</code> ${escapeHtml(p.label || "")}${vault}</td>
+            <td>${brand}</td>
+            <td><span data-tip="${escapeAttr(TIPS.pay_col_last4)}" tabindex="0">${escapeHtml(p.card_last4 || "—")}</span></td>
+            <td><span data-tip="${escapeAttr(TIPS.pay_col_expiry)}" tabindex="0">${escapeHtml(p.card_expiry || "—")}</span></td>
+            <td><span data-tip="${escapeAttr(TIPS.pay_col_updated)}" tabindex="0">${escapeHtml(p.updated_at || "—")}</span></td>
+            <td>
+              <button type="button" class="icon-btn pay-edit" data-id="${escapeAttr(p.id || "")}" data-tip="${escapeAttr(TIPS.pay_save)}">Edit</button>
+              <button type="button" class="icon-btn danger pay-del" data-id="${escapeAttr(p.id || "")}" data-tip="${escapeAttr(TIPS.pay_delete)}">Delete</button>
+            </td>
+          </tr>`;
+        })
+        .join("");
+      els.pane.innerHTML = `
+        <h3>Payments ${tip("pay_intro")}</h3>
+        <p class="hint" data-tip="${escapeAttr(TIPS.pay_intro)}">${escapeHtml(TIPS.pay_intro)}</p>
+        <p class="hint" data-tip="${escapeAttr(TIPS.pay_vault)}">Vault: oscrypt (${escapeHtml(res.key_source || "keyring|peanuts")}). PAN is never shown. ${tip("pay_pan_hidden")} ${tip("pay_confirm")} ${tip("pay_overlay")} ${tip("pay_raw_post")}</p>
+        <div class="settings-group">
+          <table class="settings-table">
+            <thead><tr>
+              <th><span class="field-label">Label${tip("pay_col_label")}</span></th>
+              <th><span class="field-label">Brand${tip("pay_col_brand")}</span></th>
+              <th><span class="field-label">Last4${tip("pay_col_last4")}</span></th>
+              <th><span class="field-label">Expiry${tip("pay_col_expiry")}</span></th>
+              <th><span class="field-label">Updated${tip("pay_col_updated")}</span></th>
+              <th></th>
+            </tr></thead>
+            <tbody>${rows || `<tr><td colspan="6" class="hint">No payment profiles</td></tr>`}</tbody>
+          </table>
+        </div>
+        <div class="settings-group">
+          <h4>Add / edit profile ${tip("pay_save")}</h4>
+          <div class="settings-field"><label>${labelWithTip("Id", "pay_id")}</label>
+            <input type="text" id="pay-id" class="mono" placeholder="russell" autocomplete="off"/></div>
+          <div class="settings-field"><label>${labelWithTip("Label", "pay_label")}</label>
+            <input type="text" id="pay-label"/></div>
+          <div class="settings-field"><label>${labelWithTip("Holder name", "pay_holder")}</label>
+            <input type="text" id="pay-holder" autocomplete="cc-name"/></div>
+          <div class="settings-field"><label>${labelWithTip("Email", "pay_email")}</label>
+            <input type="email" id="pay-email"/></div>
+          <div class="settings-field"><label>${labelWithTip("Phone", "pay_phone")}</label>
+            <input type="tel" id="pay-phone"/></div>
+          <div class="settings-field"><label>${labelWithTip("Address line 1", "pay_line1")}</label>
+            <input type="text" id="pay-line1"/></div>
+          <div class="settings-field"><label>${labelWithTip("Address line 2", "pay_line2")}</label>
+            <input type="text" id="pay-line2"/></div>
+          <div class="settings-field"><label>${labelWithTip("City", "pay_city")}</label>
+            <input type="text" id="pay-city"/></div>
+          <div class="settings-field"><label>${labelWithTip("Region", "pay_region")}</label>
+            <input type="text" id="pay-region"/></div>
+          <div class="settings-field"><label>${labelWithTip("Postal", "pay_postal")}</label>
+            <input type="text" id="pay-postal"/></div>
+          <div class="settings-field"><label>${labelWithTip("Country", "pay_country")}</label>
+            <input type="text" id="pay-country"/></div>
+          <div class="settings-field"><label>${labelWithTip("Expiry", "pay_expiry_field")}</label>
+            <input type="text" id="pay-expiry" class="mono" placeholder="MM/YY" autocomplete="off"/></div>
+          <div class="settings-field"><label>${labelWithTip("Card number", "pay_pan")}</label>
+            <input type="password" id="pay-pan" class="mono" autocomplete="off" spellcheck="false"/></div>
+          <div class="settings-field"><label>${labelWithTip("CVV", "pay_cvv")}</label>
+            <input type="password" id="pay-cvv" class="mono" autocomplete="off" spellcheck="false"/></div>
+          <button type="button" class="icon-btn" id="pay-save" data-tip="${escapeAttr(TIPS.pay_save)}">Save profile</button>
+        </div>
+        <div class="settings-group">
+          <h4>Processor allowlist ${tip("pay_allowlist")}</h4>
+          <p class="hint" data-tip="${escapeAttr(TIPS.pay_allowlist)}">${escapeHtml(TIPS.pay_allowlist)}</p>
+          <textarea id="pay-allow" rows="8" data-tip="${escapeAttr(TIPS.pay_allowlist)}">${escapeHtml(allow.join("\n"))}</textarea>
+          <button type="button" class="icon-btn" id="pay-allow-save" data-tip="${escapeAttr(TIPS.pay_allowlist)}">Save allowlist</button>
+          <button type="button" class="icon-btn" id="pay-allow-reset" data-tip="${escapeAttr(TIPS.pay_allowlist_reset)}">Reset to defaults</button>
+        </div>
+      `;
+      const byId = {};
+      profiles.forEach((p) => { byId[p.id] = p; });
+      els.pane.querySelectorAll(".pay-edit").forEach((btn) => {
+        btn.onclick = () => {
+          const p = byId[btn.getAttribute("data-id")] || {};
+          const addr = p.billing_address || {};
+          const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v || ""; };
+          set("pay-id", p.id);
+          set("pay-label", p.label);
+          set("pay-holder", p.holder_name);
+          set("pay-email", p.email);
+          set("pay-phone", p.phone);
+          set("pay-line1", addr.line1);
+          set("pay-line2", addr.line2);
+          set("pay-city", addr.city);
+          set("pay-region", addr.region);
+          set("pay-postal", addr.postal);
+          set("pay-country", addr.country);
+          set("pay-expiry", p.card_expiry);
+          set("pay-pan", "");
+          set("pay-cvv", "");
+        };
+      });
+      els.pane.querySelectorAll(".pay-del").forEach((btn) => {
+        btn.onclick = async () => {
+          try {
+            await api("/api/settings/payment", { method: "PUT", body: JSON.stringify({ action: "delete", id: btn.getAttribute("data-id") }) });
+            flashBanner("Payment profile deleted", false);
+            renderPaymentsSection();
+          } catch (e) { showErr(e); }
+        };
+      });
+      const saveBtn = els.pane.querySelector("#pay-save");
+      if (saveBtn) {
+        saveBtn.onclick = async () => {
+          const val = (id) => { const el = document.getElementById(id); return el ? el.value.trim() : ""; };
+          const body = {
+            action: "upsert",
+            id: val("pay-id"),
+            label: val("pay-label"),
+            holder_name: val("pay-holder"),
+            email: val("pay-email"),
+            phone: val("pay-phone"),
+            card_expiry: val("pay-expiry"),
+            billing_address: {
+              line1: val("pay-line1"), line2: val("pay-line2"), city: val("pay-city"),
+              region: val("pay-region"), postal: val("pay-postal"), country: val("pay-country"),
+            },
+          };
+          const pan = val("pay-pan");
+          const cvv = val("pay-cvv");
+          if (pan) body.pan = pan;
+          if (cvv) body.cvv = cvv;
+          try {
+            await api("/api/settings/payment", { method: "PUT", body: JSON.stringify(body) });
+            flashBanner("Payment profile saved", false);
+            renderPaymentsSection();
+          } catch (e) { showErr(e); }
+        };
+      }
+      const allowSave = els.pane.querySelector("#pay-allow-save");
+      if (allowSave) {
+        allowSave.onclick = async () => {
+          const raw = (document.getElementById("pay-allow") || {}).value || "";
+          const hosts = raw.split("\n").map((s) => s.trim()).filter(Boolean);
+          try {
+            await api("/api/settings/payment", { method: "PUT", body: JSON.stringify({ action: "set_allowlist", allowlist: hosts }) });
+            flashBanner("Allowlist saved", false);
+            renderPaymentsSection();
+          } catch (e) { showErr(e); }
+        };
+      }
+      const allowReset = els.pane.querySelector("#pay-allow-reset");
+      if (allowReset) {
+        allowReset.onclick = async () => {
+          try {
+            await api("/api/settings/payment", { method: "PUT", body: JSON.stringify({ action: "reset_allowlist" }) });
+            flashBanner("Allowlist reset to defaults", false);
+            renderPaymentsSection();
+          } catch (e) { showErr(e); }
+        };
+      }
+    } catch (e) {
+      els.pane.innerHTML = `<h3>Payments</h3><p class="hint model-editor-err">${escapeHtml(e.message || String(e))}</p>`;
+    }
   }
 
   async function renderBrowserSection() {
@@ -2749,6 +2957,9 @@
     } else if (section === "browser") {
       els.pane.innerHTML = `<h3>Browser</h3><p class="hint">Loading…</p>`;
       renderBrowserSection();
+    } else if (section === "payments") {
+      els.pane.innerHTML = `<h3>Payments</h3><p class="hint">Loading…</p>`;
+      renderPaymentsSection();
     } else if (section === "sinks") {
       els.pane.innerHTML = `<h3>Sinks</h3><p class="hint">Loading…</p>`;
       renderSinksSection();

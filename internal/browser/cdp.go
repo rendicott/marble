@@ -51,10 +51,11 @@ type HTTPDoer interface {
 type DialFunc func(ctx context.Context, wsURL string) (*cdpSession, error)
 
 type cdpSession struct {
-	ws   *websocket.Conn
-	next int64
-	mu   sync.Mutex
-	wait map[int64]chan cdpResp
+	ws     *websocket.Conn
+	next   int64
+	mu     sync.Mutex
+	wait   map[int64]chan cdpResp
+	events []cdpResp
 }
 
 type cdpResp struct {
@@ -130,6 +131,30 @@ func fetchTabs(ctx context.Context, client HTTPDoer, endpoint string) ([]Tab, er
 	return pages, nil
 }
 
+func fetchDebugTargets(ctx context.Context, client HTTPDoer, endpoint string) ([]Tab, error) {
+	endpoint = strings.TrimRight(strings.TrimSpace(endpoint), "/")
+	if !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") {
+		endpoint = "http://" + endpoint
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"/json/list", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("cdp /json/list status %d", resp.StatusCode)
+	}
+	var tabs []Tab
+	if err := json.NewDecoder(resp.Body).Decode(&tabs); err != nil {
+		return nil, err
+	}
+	return tabs, nil
+}
+
 func mergeOpenerIDs(pages []Tab, infos []targetInfo) []Tab {
 	if len(pages) == 0 || len(infos) == 0 {
 		return pages
@@ -179,6 +204,14 @@ func (s *cdpSession) readLoop() {
 			continue
 		}
 		if resp.ID == 0 {
+			if resp.Method != "" {
+				s.mu.Lock()
+				s.events = append(s.events, resp)
+				if len(s.events) > 256 {
+					s.events = s.events[len(s.events)-256:]
+				}
+				s.mu.Unlock()
+			}
 			continue
 		}
 		s.mu.Lock()
@@ -195,6 +228,10 @@ func (s *cdpSession) readLoop() {
 }
 
 func (s *cdpSession) call(ctx context.Context, method string, params interface{}) (json.RawMessage, error) {
+	return s.callSession(ctx, "", method, params)
+}
+
+func (s *cdpSession) callSession(ctx context.Context, sessionID, method string, params interface{}) (json.RawMessage, error) {
 	id := atomic.AddInt64(&s.next, 1)
 	msg := map[string]interface{}{
 		"id":     id,
@@ -202,6 +239,9 @@ func (s *cdpSession) call(ctx context.Context, method string, params interface{}
 	}
 	if params != nil {
 		msg["params"] = params
+	}
+	if sessionID != "" {
+		msg["sessionId"] = sessionID
 	}
 	ch := make(chan cdpResp, 1)
 	s.mu.Lock()
@@ -242,6 +282,17 @@ func (s *cdpSession) call(ctx context.Context, method string, params interface{}
 		s.mu.Unlock()
 		return nil, fmt.Errorf("cdp timeout: %s", method)
 	}
+}
+
+func (s *cdpSession) drainEvents() []cdpResp {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := s.events
+	s.events = nil
+	return out
 }
 
 func (s *cdpSession) close() {
