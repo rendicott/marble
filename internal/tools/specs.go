@@ -337,7 +337,7 @@ func allSpecs() []model.ToolSpec {
 					"computer_id": map[string]interface{}{"type": "string"},
 				},
 			}),
-		spec("computer_screenshot", "Capture peer primary display (JPEG, max edge 1280) as an image attachment, or a REGION of it at native detail. meta.w/h are IMAGE pixels (click space); meta.screen_w/h are full display; meta.scale = display px per image px; meta.region = captured display area; meta.downscaled = fewer image px than display px (small targets unreliable). SMALL TARGETS (phone/VM mirror, dense table, tiny controls): pass region={x,y,w,h} in the pixels of the image you are looking at to get that area at full detail; clicks then use the new image's pixels (mapped back by the peer) and post-click shots stay zoomed until you take a screenshot without region. meta.window_title/meta.focused_app are best-effort (may be absent). After a desktop click, type, or key, a post-action shot is already attached — do NOT immediately re-call this. USE when CDP fails, click_text/click_button miss, or for non-browser apps. Look at pixels; if ui_unchanged after clicks/type → computer_confirm. To READ peer state (files, logs, config, installed software) prefer computer_exec over screenshotting a terminal — a >40-line-tall window truncates output you cannot scroll.",
+		spec("computer_screenshot", "Capture peer primary display (JPEG, max edge 1280) as an image attachment, or a REGION of it at native detail. meta.w/h are IMAGE pixels (click space); meta.screen_w/h are full display; meta.scale = display px per image px; meta.region = captured display area; meta.downscaled = fewer image px than display px (small targets unreliable). SMALL TARGETS (phone/VM mirror, dense table, tiny controls): pass region={x,y,w,h} in the pixels of the image you are looking at to get that area at full detail; clicks then use the new image's pixels (mapped back by the peer) and post-click shots stay zoomed until you take a screenshot without region. meta.window_title/meta.focused_app are best-effort (may be absent). After a desktop click, type, or key, a post-action shot is already attached — do NOT immediately re-call this. USE when CDP fails, click_text/click_button miss, or for non-browser apps. Look at pixels; if ui_unchanged after clicks/type → computer_confirm. To READ peer state (files, logs, config, installed software) prefer computer_exec over screenshotting a terminal — a >40-line-tall window truncates output you cannot scroll. Native dialogs/popovers invisible in the JPEG (payment sheets, menus): computer_ax when the peer advertises caps.a11y.",
 			map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -355,7 +355,7 @@ func allSpecs() []model.ToolSpec {
 					"max_edge": map[string]interface{}{"type": "integer", "description": "Optional longest-edge cap (default 1280; 0 = uncapped up to 4096)."},
 				},
 			}),
-		spec("computer_desktop_act", "OS-level click/type/key on Marble Peer. Click coords are IMAGE pixels from the latest screenshot (meta.w×meta.h), not necessarily full screen size. Workflow: screenshot → LOOK → click button=1. click, type, AND key return a post-action screenshot in the same result when the peer sends one (attachment_id top-level); an older peer that omits the key screenshot still returns the key result. If ui_unchanged=true STOP repeating — the click missed or the text did not land in a focused field. If focus_changed=true the keystrokes went to a different app and the text did NOT land in the intended window — read typed_into and expected_app, then click the target or pass expect_app before typing again. expect_app is the app that must be frontmost to receive this input; the peer activates it and refuses if it cannot. Near-duplicate clicks and repeated identical typed text both escalate. Prefer click_button for labeled web buttons. To run a command and read its actual output (not a screenshot of a terminal), use computer_exec instead of type into a shell window.",
+		spec("computer_desktop_act", "OS-level click/type/key on Marble Peer. Click coords are IMAGE pixels from the latest screenshot (meta.w×meta.h), not necessarily full screen size. Workflow: screenshot → LOOK → click button=1. click, type, AND key return a post-action screenshot in the same result when the peer sends one (attachment_id top-level); an older peer that omits the key screenshot still returns the key result. If ui_unchanged=true STOP repeating — the click missed or the text did not land in a focused field. If focus_changed=true the keystrokes went to a different app and the text did NOT land in the intended window — read typed_into and expected_app, then click the target or pass expect_app before typing again. expect_app is the app that must be frontmost to receive this input; the peer activates it and refuses if it cannot. Near-duplicate clicks and repeated identical typed text both escalate. Prefer click_button for labeled web buttons. To run a command and read its actual output (not a screenshot of a terminal), use computer_exec instead of type into a shell window. Native dialogs/popovers (payment sheets, menus): computer_ax click by element_token when caps.a11y.",
 			map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -368,6 +368,24 @@ func allSpecs() []model.ToolSpec {
 					"button":      map[string]interface{}{"type": "string", "description": "1=left (default), 2=middle, 3=right. Never empty."},
 					"zoom":        map[string]interface{}{"type": "boolean", "description": "click only: post-click shot is a native-detail crop centred on the click (verify you hit the intended control). Later clicks use that crop's pixels."},
 					"expect_app":  map[string]interface{}{"type": "string", "description": "the app that must be frontmost to receive this input; the peer activates it and refuses if it cannot."},
+				},
+				"required": []string{"action"},
+			}),
+		spec("computer_ax", "Read and click the peer's native accessibility tree (AT-SPI/UIA/AX). Sees native dialogs and popovers that screenshots and CDP miss — payment sheets, menus, OS prompts. Workflow: action=list → pick pid+window_id → action=state (optional query, optional screenshot=true) → action=click with element_token from that state. Tokens are per-session and expire on the next state read; re-state before clicking again. Coordinate clicks need x,y plus capture_id from the same state. Requires caps.a11y. Fall back to computer_screenshot + computer_desktop_act when the tree is empty or the peer lacks the cap.",
+			map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"computer_id":   map[string]interface{}{"type": "string"},
+					"action":        map[string]interface{}{"type": "string", "description": "list|state|click"},
+					"pid":           map[string]interface{}{"type": "integer", "description": "Process id from action=list (required for state and click)"},
+					"window_id":     map[string]interface{}{"type": "integer", "description": "Window id from action=list (required for state and click)"},
+					"query":         map[string]interface{}{"type": "string", "description": "state only: optional filter over the tree"},
+					"screenshot":    map[string]interface{}{"type": "boolean", "description": "state only: also capture the window as a PNG attachment"},
+					"session":       map[string]interface{}{"type": "string", "description": "click only: session label from the matching state read, if the peer returned one"},
+					"element_token": map[string]interface{}{"type": "string", "description": "click: token from the latest state tree. Expires on the next state read."},
+					"x":             map[string]interface{}{"type": "integer", "description": "click: window-space x when not using element_token"},
+					"y":             map[string]interface{}{"type": "integer", "description": "click: window-space y when not using element_token"},
+					"capture_id":    map[string]interface{}{"type": "string", "description": "click: capture_id from the state that produced the x,y coordinates"},
 				},
 				"required": []string{"action"},
 			}),
@@ -519,6 +537,42 @@ func allSpecs() []model.ToolSpec {
 					"tab":      map[string]interface{}{"type": "string", "description": "CDP tab/target id; empty = session active tab"},
 				},
 				"required": []string{"action"},
+			}),
+		spec("payment_profiles", "Saved payment profiles (contact + card metadata). action=list|get|create|update|delete. "+
+			"list/get return brand, last4, expiry, contact — never PAN/CVV or vault ciphertext. "+
+			"create/update accept pan/cvv and write them to the oscrypt vault; results never echo secrets. "+
+			"A profile without a card is valid (contact-only). Prefer Settings → Payments for operator entry.",
+			map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"action":          map[string]interface{}{"type": "string", "description": "list|get|create|update|delete"},
+					"id":              map[string]interface{}{"type": "string", "description": "profile slug"},
+					"label":           map[string]interface{}{"type": "string"},
+					"holder_name":     map[string]interface{}{"type": "string"},
+					"email":           map[string]interface{}{"type": "string"},
+					"phone":           map[string]interface{}{"type": "string"},
+					"billing_address": map[string]interface{}{"type": "object"},
+					"card_expiry":     map[string]interface{}{"type": "string", "description": "MM/YY or MM/YYYY"},
+					"pan":             map[string]interface{}{"type": "string", "description": "create/update only; vaulted; masked in transcript"},
+					"cvv":             map[string]interface{}{"type": "string", "description": "create/update only; vaulted; masked in transcript"},
+				},
+				"required": []string{"action"},
+			}),
+		spec("payment_fill", "Fill a saved payment profile into the local browser checkout. "+
+			"Walks frames, auto-detects card fields (autocomplete then name/id), and types with native key events. "+
+			"PAN/CVV are typed only into processor-allowlisted frame origins; a card field on any other origin aborts with no keystrokes. "+
+			"Contact fields are refused in a cross-site overlay iframe. "+
+			"Before typing PAN or CVV, operator Accept is required (risk=money). Contact-only fills skip confirm. "+
+			"Result lists profile, brand+last4, and {field_kind, frame_origin, filled} — never secret values.",
+			map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"profile": map[string]interface{}{"type": "string", "description": "payment profile slug"},
+					"target":  map[string]interface{}{"type": "string", "description": "optional CSS selector"},
+					"fields":  map[string]interface{}{"type": "object", "description": "optional map, e.g. {\"card_number\":\"auto\",\"cvv\":\"auto\"}; omit to auto-detect"},
+					"tab":     map[string]interface{}{"type": "string", "description": "CDP tab/target id; empty = session active tab"},
+				},
+				"required": []string{"profile"},
 			}),
 		spec("computer_confirm", "Ask a human to Accept/Deny a high-risk action (default DENY after 120s). Surfaces in Marble harness UI (Accept/Deny card in the session), AND on the peer (notification/tray/mini-UI). Prefer telling the user to click Accept in Marble if they are remote from the peer. Do not assume acceptance.",
 			map[string]interface{}{

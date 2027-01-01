@@ -11,3 +11,6 @@
 # local operator overrides (never commit)
 /deploy/*.service
 !/deploy/*.service.example
+
+# local spike scratch (never commit)
+/tmp/
