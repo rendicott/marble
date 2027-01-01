@@ -40,6 +40,8 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		s.handleTTSSettings(w, r)
 	case path == "browser":
 		s.handleBrowserSettings(w, r)
+	case path == "payment":
+		s.handlePaymentSettings(w, r)
 	case path == "sinks" || strings.HasPrefix(path, "sinks/"):
 		s.handleSinksSettings(w, r)
 	case path == "agents" || strings.HasPrefix(path, "agents/"):

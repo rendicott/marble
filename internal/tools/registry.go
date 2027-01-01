@@ -114,6 +114,8 @@ type Registry struct {
 	Browser *browser.Manager
 	MCP     *mcp.Manager
 	Agents  *agentproc.Manager
+	// PaymentDB is marble.db for payment_profiles metadata (ADR-0045). PAN/CVV stay in the oscrypt vault.
+	PaymentDB *db.DB
 
 	// SinksExec is manage_sinks (ADR-0028). Wired from main to sink.Manager.ManageTool.
 	SinksExec func(ctx context.Context, argsJSON, sessionID string) (string, error)
@@ -196,7 +198,7 @@ func (r *Registry) Specs() []model.ToolSpec {
 func filterBrowserSpecs(in []model.ToolSpec) []model.ToolSpec {
 	out := make([]model.ToolSpec, 0, len(in))
 	for _, s := range in {
-		if strings.HasPrefix(s.Function.Name, "browser_") {
+		if strings.HasPrefix(s.Function.Name, "browser_") || s.Function.Name == "payment_fill" {
 			continue
 		}
 		out = append(out, s)
@@ -236,10 +238,20 @@ func RedactPasswordArgs(argsJSON string) string {
 	if err := json.Unmarshal([]byte(argsJSON), &m); err != nil {
 		return argsJSON
 	}
-	if _, ok := m["password"]; !ok {
+	changed := false
+	if _, ok := m["password"]; ok {
+		m["password"] = "[redacted:password]"
+		changed = true
+	}
+	for _, k := range []string{"pan", "cvv", "card_number", "cvc"} {
+		if _, ok := m[k]; ok {
+			m[k] = "[redacted:payment]"
+			changed = true
+		}
+	}
+	if !changed {
 		return argsJSON
 	}
-	m["password"] = "[redacted:password]"
 	b, err := json.Marshal(m)
 	if err != nil {
 		return argsJSON
@@ -252,11 +264,18 @@ func redactPasswordArgFromText(argsJSON, text string) string {
 	if err := json.Unmarshal([]byte(argsJSON), &m); err != nil {
 		return text
 	}
-	pw, _ := m["password"].(string)
-	if pw == "" || text == "" {
+	if text == "" {
 		return text
 	}
-	return strings.ReplaceAll(text, pw, "[redacted:password]")
+	if pw, _ := m["password"].(string); pw != "" {
+		text = strings.ReplaceAll(text, pw, "[redacted:password]")
+	}
+	for _, k := range []string{"pan", "cvv", "card_number", "cvc"} {
+		if sec, _ := m[k].(string); sec != "" {
+			text = strings.ReplaceAll(text, sec, "[redacted:payment]")
+		}
+	}
+	return text
 }
 
 func (r *Registry) executeObserved(name, argsJSON string, tc *TurnContext) ObservedTool {
@@ -401,6 +420,8 @@ func (r *Registry) executeObserved(name, argsJSON string, tc *TurnContext) Obser
 		out, err = r.computerScreenshot(argsJSON, tc)
 	case "computer_desktop_act":
 		out, err = r.computerDesktopAct(argsJSON, tc)
+	case "computer_ax":
+		out, err = r.computerAX(argsJSON, tc)
 	case "computer_exec":
 		out, err = r.computerExec(argsJSON, tc)
 	case "computer_browser_ensure":
@@ -429,6 +450,10 @@ func (r *Registry) executeObserved(name, argsJSON string, tc *TurnContext) Obser
 		out, err = r.browserHandoff(argsJSON, tc)
 	case "browser_credentials":
 		out, err = r.browserCredentials(argsJSON, tc)
+	case "payment_profiles":
+		out, err = r.paymentProfiles(argsJSON, tc)
+	case "payment_fill":
+		out, err = r.paymentFill(argsJSON, tc)
 	case "computer_confirm":
 		out, err = r.computerConfirm(argsJSON, tc)
 	case "computer_stop":

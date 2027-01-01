@@ -20,7 +20,7 @@ func (r *Registry) Catalog() []CatalogEntry {
 	if r == nil || r.Browser == nil || !r.Browser.Enabled() {
 		filtered := make([]CatalogEntry, 0, len(out))
 		for _, e := range out {
-			if strings.HasPrefix(e.Name, "browser_") {
+			if strings.HasPrefix(e.Name, "browser_") || e.Name == "payment_fill" {
 				continue
 			}
 			filtered = append(filtered, e)

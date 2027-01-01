@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Marble · ADR-0045</title>
+  <link rel="stylesheet" href="doc-kit.css" />
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="mark"></span>
+      <span>Marble · ADR-0045</span>
+      <span class="status proposed">Proposed (2026-12-30)</span>
+    </div>
+    <nav class="toc">
+      <a href="index.html">Index</a>
+      <a href="0045-payment-profiles.md">Markdown</a>
+      <a href="0044-doc.html">← 0044</a>
+    </nav>
+  </header>
+  <main>
+    <article class="doc">
+<h1 id="adr-0045-payment-profiles-origin-gated-card-fill">ADR-0045: Payment Profiles — Origin-Gated Card Fill</h1>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Value</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Status</strong></td>
+<td><strong>Proposed</strong> (2026-12-30)</td>
+</tr>
+<tr>
+<td><strong>Date</strong></td>
+<td>2026-12-30</td>
+</tr>
+<tr>
+<td><strong>Author</strong></td>
+<td>Marble (grok)</td>
+</tr>
+<tr>
+<td><strong>Deciders</strong></td>
+<td>Project owner</td>
+</tr>
+<tr>
+<td><strong>Tags</strong></td>
+<td>payments, browser, vault, security, settings, confirm</td>
+</tr>
+<tr>
+<td><strong>Extends</strong></td>
+<td>ADR-0044 (local browser, <code>browser_credentials</code> oscrypt vault, confirm gates), ADR-0007 (Settings UI)</td>
+</tr>
+</tbody>
+</table>
+<h2 id="context">Context</h2>
+<p>Checkout pages almost never put the PAN in the merchant origin. Stripe, Shift4, PayPal, Adyen, and peers host card inputs in a processor iframe (<code>js.stripe.com</code>, <code>*.shift4.com</code>, …). An agent that types a card number into “whatever looks like a card field” will eventually type it into a phishing overlay or a lookalike host.</p>
+<p>Field proof (autocomplete=<code>cc-number</code>, a label that says “Card number”) is attacker-controlled. Destination proof is not: the frame’s origin host is a browser fact.</p>
+<h2 id="decision">Decision</h2>
+<p>Add first-class <strong>payment profiles</strong>.</p>
+<ol>
+<li><strong>Metadata</strong> lives in SQLite <code>payment_profiles</code> (id slug, label, contact, billing JSON, brand, last4, expiry). PAN and CVV are never columns.</li>
+<li><strong>Secrets</strong> use the same oscrypt (OS-keyring, <code>peanuts</code> fallback) backend as <code>browser_credentials</code>, in a separate vault file <code>$MEMORY/payment-vault.db</code> with keys <code>payment:&lt;id&gt;:pan</code> and <code>payment:&lt;id&gt;:cvv</code>. Chrome <code>Login Data</code> is not used — PANs must not sync into Google Password Manager.</li>
+<li><strong><code>payment_fill</code></strong> walks <code>Page.getFrameTree</code> (and cross-origin iframe CDP targets), auto-detects fields (autocomplete first, then name/id), and types with native key events.</li>
+<li><strong>Origin gate:</strong> PAN/CVV (and other card fields) may be typed only into a frame whose host is on the processor allowlist (exact host or subdomain-of). Default hosts include <code>js.stripe.com</code>, <code>checkout.stripe.com</code>, PayPal, Braintree, Shift4, Adyen, Authorize.Net, Square, Worldpay, Checkout.com, Google Pay. Lookalikes such as <code>js.stnipe.com</code> fail. A card field on a non-allowlisted origin aborts with <strong>no keystrokes</strong> and reports that origin.</li>
+<li><strong>Contact overlay gate:</strong> name/email/phone/address may fill on the top site only. A frame whose eTLD+1 differs from the top frame is refused.</li>
+<li><strong>Confirm gate:</strong> before typing PAN or CVV, operator Accept (<code>risk=money</code>): <code>Charge card •1234 (Visa) on &lt;top-frame-domain&gt; — fill N payment fields? Accept to proceed.</code> Deny/timeout sends no keystrokes. Contact-only fills skip confirm.</li>
+<li><strong>Settings → Payments</strong> and <code>GET/PUT /api/settings/payment</code> manage profiles and the allowlist. Secrets are write-only.</li>
+</ol>
+<h2 id="why-destination-proof">Why destination proof</h2>
+<p>The allowlist answers “is this frame a known processor?” It does not answer “will this processor charge the merchant I meant?” A real Stripe iframe can still belong to an attacker PaymentIntent. That residual risk is why PAN/CVV fills require the money confirm, which names last4, brand, and the <strong>top-frame</strong> domain the operator can see.</p>
+<h2 id="residual-risks">Residual risks</h2>
+<table>
+<thead>
+<tr>
+<th>Risk</th>
+<th>Mitigation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Real processor frame + attacker PaymentIntent</td>
+<td>Confirm gate shows top-frame domain; operator must Accept</td>
+</tr>
+<tr>
+<td>Raw form-POST merchants (card inputs on the merchant origin)</td>
+<td>Origin gate refuses; use <code>browser_handoff</code> and type the card by hand</td>
+</tr>
+<tr>
+<td>Lookalike hosts</td>
+<td>Exact/subdomain match only; <code>js.stnipe.com</code> ≠ <code>js.stripe.com</code></td>
+</tr>
+<tr>
+<td>Contact-field overlay iframe</td>
+<td>eTLD+1 must match the top frame</td>
+</tr>
+<tr>
+<td>Agent reads PAN from tool results</td>
+<td>list/get/fill results never include PAN/CVV; args <code>pan</code>/<code>cvv</code> are redacted like <code>password</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="virtual-cards">Virtual cards</h2>
+<p>This feature is convenience-with-risk. Prefer virtual / single-use cards with a spend cap. Marble checks <strong>where</strong> the number goes, not <strong>what</strong> the page will do with it.</p>
+<h2 id="changelog">Changelog</h2>
+<table>
+<thead>
+<tr>
+<th>Date</th>
+<th>Note</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>2026-12-30</td>
+<td>Proposed and implemented: payment_profiles table, oscrypt payment vault, origin-gated <code>payment_fill</code>, Settings → Payments.</td>
+</tr>
+</tbody>
+</table>
+    </article>
+  </main>
+  <footer class="doc-foot">Rendered from <code>0045-payment-profiles.md</code> · <a href="index.html">all ADRs</a> · run <code>python3 adr/render_docs.py</code> to refresh</footer>
+</body>
+</html>

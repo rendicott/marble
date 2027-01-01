@@ -28,6 +28,8 @@ type Caps struct {
 	Lock bool `json:"lock,omitempty"`
 	// Region: screenshot accepts region/space/scale/max_edge and desktop_click zoom.
 	Region bool `json:"region,omitempty"`
+	// A11y: peer can run ax_list_windows / ax_state / ax_click (native accessibility tree).
+	A11y bool `json:"a11y,omitempty"`
 }
 
 // Envelope is a wire message (both directions).

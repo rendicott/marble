@@ -654,6 +654,7 @@ func main() {
 	watchMgr.Notify = notifyPending
 	toolReg.Watch = watchMgr
 	toolReg.Browser = browserMgr
+	toolReg.PaymentDB = sqldb
 
 	// ADR-0015 cron: durable schedules → inject prompt + start turn
 	var modelOK atomicBool
