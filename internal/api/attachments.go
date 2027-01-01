@@ -114,10 +114,6 @@ func (s *Server) stageAttachment(w http.ResponseWriter, r *http.Request, sess *s
 		http.Error(w, "session closed", http.StatusBadRequest)
 		return
 	}
-	if sess.IsBusy() {
-		http.Error(w, "session busy", http.StatusConflict)
-		return
-	}
 	if err := r.ParseMultipartForm(db.AttMaxFileBytes + (1 << 20)); err != nil {
 		http.Error(w, "bad multipart", http.StatusBadRequest)
 		return

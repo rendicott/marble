@@ -633,6 +633,28 @@ func main() {
 	toolReg.Cont = cont
 	defer cont.Stop()
 
+	if agents != nil {
+		agents.OnFinish = func(sessionID, taskID string) {
+			if cont != nil {
+				for _, j := range cont.List(sessionID) {
+					if j != nil && !j.Cancelled && j.WaitTask == taskID {
+						return
+					}
+				}
+			}
+			s, err := reg.EnsureLoaded(sessionID)
+			if err != nil || s.Status == "closed" {
+				return
+			}
+			t, ok := agents.Get(taskID)
+			if !ok || t == nil {
+				return
+			}
+			text := formatAgentFinishContinuation(t)
+			_ = runner.PostContinuation(s, text)
+		}
+	}
+
 	// ADR-0041 watch obligations: durable bgtask + continuation joins.
 	watchMgr = watch.New(sqldb, bg, cont, func(sessionID, text string) watch.WakeResult {
 		s, err := reg.EnsureLoaded(sessionID)
@@ -1124,4 +1146,30 @@ func runRepairSessions(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func formatAgentFinishContinuation(t *agentproc.Task) string {
+	if t == nil {
+		return "Background agent task finished. Verify the result before trusting it."
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Background agent task %s (%s) finished with status %s.", t.ID, t.Format, t.Status)
+	if t.ExitCode != nil {
+		fmt.Fprintf(&b, " exit=%d.", *t.ExitCode)
+	}
+	if t.Error != "" {
+		fmt.Fprintf(&b, "\nError: %s", t.Error)
+	}
+	if t.Result != nil {
+		if t.Result.Summary != "" {
+			fmt.Fprintf(&b, "\nSummary:\n%s", t.Result.Summary)
+		} else if t.Result.Error != "" {
+			fmt.Fprintf(&b, "\nResult error: %s", t.Result.Error)
+		}
+		if t.Result.StderrTail != "" {
+			fmt.Fprintf(&b, "\nStderr tail:\n%s", t.Result.StderrTail)
+		}
+	}
+	b.WriteString("\nVerify the result and the workspace; do not trust the summary blindly.")
+	return b.String()
 }

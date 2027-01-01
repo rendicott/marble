@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -49,20 +50,25 @@ func (r *Runner) PostUserMessage(s *Session, text string, actor *Actor) bool {
 }
 
 // PostUserMessageWithAttachments commits optional staged attachment ids (ADR-0019).
+// A message sent while the turn is busy is queued and submitted when the turn ends.
 func (r *Runner) PostUserMessageWithAttachments(s *Session, text string, actor *Actor, attachmentIDs []string) bool {
-	return r.postMessage(s, text, false, actor, TurnOpts{}, attachmentIDs)
+	if r.postMessage(s, text, false, actor, TurnOpts{}, attachmentIDs) {
+		return true
+	}
+	s.mu.Lock()
+	closed := s.Status == "closed"
+	s.mu.Unlock()
+	if closed {
+		return false
+	}
+	_, err := r.enqueueMessage(s, text, false, actor, TurnOpts{}, attachmentIDs)
+	return err == nil
 }
 
 // PostContinuation injects a scheduled continuation prompt (same as user turn).
+// If the session is busy the prompt is queued and submitted when the turn ends.
 func (r *Runner) PostContinuation(s *Session, text string) bool {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return true
-	}
-	if !strings.HasPrefix(text, "[scheduled continuation]") {
-		text = "[scheduled continuation]\n" + text
-	}
-	return r.postMessage(s, text, true, nil, TurnOpts{}, nil)
+	return r.EnqueueContinuation(s, text)
 }
 
 // PostCron injects a cron fire prompt (ADR-0015/0018). modelID is optional catalog pin for this fire only.
@@ -215,6 +221,7 @@ func (r *Runner) runTurn(s *Session) {
 			}
 		}
 		s.endTurn()
+		r.submitNextQueued(s)
 		// Let other harnesses use any desktop peer this turn locked.
 		if r.Tools != nil && r.Tools.PeerHub != nil {
 			r.Tools.PeerHub.ReleaseLocks(s.ID)
@@ -222,7 +229,7 @@ func (r *Runner) runTurn(s *Session) {
 		if r.Reg != nil {
 			r.Reg.syncSessionRow(s)
 			// ADR-0023 Clerk: enqueue idle summary after any busy→idle
-			if r.Reg.OnSessionIdle != nil {
+			if r.Reg.OnSessionIdle != nil && !s.IsBusy() {
 				r.Reg.OnSessionIdle(s)
 			}
 		}
@@ -775,6 +782,7 @@ func (r *Runner) runTurn(s *Session) {
 				}
 
 				toolResult := r.observeTool(s, name, call.ID, rawArgs, tc)
+				skill := loadedSkillName(name, rawArgs, toolResult)
 
 				s.finishCurrentTool(toolResult)
 				s.appendStep(TurnStep{
@@ -785,7 +793,7 @@ func (r *Runner) runTurn(s *Session) {
 				})
 				s.publish(Event{
 					Type: "tool",
-					Tool: &ToolInfo{ID: call.ID, Name: name, Args: args, Result: toolResult, Phase: "result"},
+					Tool: &ToolInfo{ID: call.ID, Name: name, Args: args, Result: toolResult, Phase: "result", Skill: skill},
 				})
 				s.publishTurnProgress()
 
@@ -795,6 +803,12 @@ func (r *Runner) runTurn(s *Session) {
 
 				s.mu.Lock()
 				tm, omitNote := recordToolResultLocked(s, name, call.ID, toolResult, em.CapImages)
+				if skill != "" {
+					tm.Skill = skill
+					if n := len(s.ui); n > 0 {
+						s.ui[n-1].Skill = skill
+					}
+				}
 				s.mu.Unlock()
 				if omitNote != "" {
 					// Never call advisory() while holding s.mu — it re-locks via appendStep
@@ -1488,6 +1502,24 @@ func recordToolResultLocked(s *Session, name, callID, toolResult string, capImag
 		Name:       name,
 	})
 	return tm, omitNote
+}
+
+// loadedSkillName returns the skill_load name when that call succeeded.
+// Failed loads are prefixed with "error:" by ExecuteObserved.
+func loadedSkillName(tool, argsJSON, result string) string {
+	if tool != "skill_load" {
+		return ""
+	}
+	if strings.HasPrefix(strings.TrimSpace(result), "error:") {
+		return ""
+	}
+	var a struct {
+		Name string `json:"name"`
+	}
+	if json.Unmarshal([]byte(argsJSON), &a) != nil {
+		return ""
+	}
+	return strings.TrimSpace(a.Name)
 }
 
 func compact(s string, n int) string {

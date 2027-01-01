@@ -33,6 +33,7 @@ type Event struct {
 	Title       string                 `json:"title,omitempty"` // session_meta title refresh
 	TitleCustom bool                   `json:"title_custom,omitempty"`
 	ImageLimit  *ImageLimitInfo        `json:"image_limit,omitempty"` // session_meta image cap refresh
+	Queue       []QueuedMessage        `json:"queue,omitempty"`       // waiting chat messages (type=queue)
 	At          time.Time              `json:"at"`
 }
 
@@ -53,6 +54,8 @@ type ToolInfo struct {
 	Args   string `json:"args,omitempty"`
 	Result string `json:"result,omitempty"`
 	Phase  string `json:"phase"` // start | result
+	// Skill is the skill_load name when that call succeeded.
+	Skill string `json:"skill,omitempty"`
 }
 
 // Message is a transcript entry shown in the UI / stored in history.
@@ -75,6 +78,8 @@ type Message struct {
 	Presentation *Presentation `json:"presentation,omitempty"`
 	// Refs: continuation / task ids this tool call created (live UI chips).
 	Refs []TaskRef `json:"refs,omitempty"`
+	// Skill is the skill_load name when that call succeeded (chat charm).
+	Skill string `json:"skill,omitempty"`
 	// ModelOmit hides this row from the model projection (overage-rescue).
 	// ModelStub is the model-visible body when the raw content stays in the UI.
 	ModelOmit string `json:"model_omit,omitempty"`
@@ -216,6 +221,10 @@ type Session struct {
 	searchTerms map[string]int
 	// searchFlush merges searchTerms into SQLite. The registry sets it.
 	searchFlush func(*Session)
+	// queue holds user and continuation messages waiting for the current turn.
+	queue []queuedItem
+	// onIdle drains the queue after an exclusive lock is released.
+	onIdle func()
 }
 
 // SetLastPeerAction records a short computer_* blurb for session info (in-memory).
@@ -551,7 +560,11 @@ func (s *Session) BeginExclusive() bool {
 func (s *Session) EndExclusive() {
 	s.mu.Lock()
 	s.busy = false
+	hook := s.onIdle
 	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 }
 
 // IsBusy reports whether a turn is in progress.
@@ -620,6 +633,7 @@ func (s *Session) snapshotDocLocked(workspace, modelName string) *memory.Session
 			UserSub:    m.UserSub,
 			ModelOmit:  m.ModelOmit,
 			ModelStub:  m.ModelStub,
+			Skill:      m.Skill,
 		}
 		if m.Presentation != nil {
 			tm.PresentationJSON = MarshalPresentationCompact(m.Presentation)
@@ -731,6 +745,7 @@ func (s *Session) loadFromDocLocked(doc *memory.SessionDoc) {
 			UserSub:    m.UserSub,
 			ModelOmit:  m.ModelOmit,
 			ModelStub:  m.ModelStub,
+			Skill:      m.Skill,
 		}
 		um.Attachments = uiAttachmentsFromTranscript(m.Attachments)
 		um.Refs = uiRefsFromTranscript(m.Refs)

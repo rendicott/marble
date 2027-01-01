@@ -57,6 +57,7 @@
     turnDown: document.getElementById("btn-turn-down"),
     jumpBottom: document.getElementById("btn-jump-bottom"),
     attachWarn: document.getElementById("attach-warn"),
+    queueBar: document.getElementById("queue-bar"),
     attModal: document.getElementById("att-modal"),
     attModalTitle: document.getElementById("att-modal-title"),
     attModalBody: document.getElementById("att-modal-body"),
@@ -139,6 +140,7 @@
   let lastPlacedTurnStart = null; // re-place card after the user msg when a new turn starts
   let busyPollTimer = null; // backup poll while turn runs (SSE can drop/reconnect)
   let syncInFlight = false;
+  let queuedMessages = [];
 
   function isMobileLayout() {
     return window.matchMedia("(max-width: 720px)").matches;
@@ -941,13 +943,13 @@
     els.input.disabled = !on || closed;
     // Block Send while attachments are still uploading (avoids race / missing ids).
     const uploading = attachUploading > 0;
-    els.send.disabled = !on || busy || closed || uploading;
+    els.send.disabled = !on || closed || uploading;
     if (els.fork) els.fork.disabled = !on || busy || closed || uploading;
     if (els.send) {
       els.send.title = uploading
         ? "Wait for attachment upload to finish"
         : busy
-          ? "Turn in progress"
+          ? "Queue message until this turn finishes"
           : "";
     }
     if (els.sessionModel) {
@@ -1312,6 +1314,7 @@
       (m && m.content) || "",
       attachmentIds(m),
       m && m._expanded ? "1" : "0",
+      (m && m.skill) || "",
     ]);
   }
 
@@ -1351,6 +1354,7 @@
       if ((x.content || "") !== (y.content || "")) return false;
       if (!!x._expanded !== !!y._expanded) return false;
       if (attachmentIds(x) !== attachmentIds(y)) return false;
+      if ((x.skill || "") !== (y.skill || "")) return false;
     }
     return true;
   }
@@ -1418,6 +1422,7 @@
     }
     els.transcript.appendChild(frag);
     paintedTranscriptSig = transcriptPaintSig();
+    paintPendingSkillCharms();
 
     // Re-inject progress after the latest user turn (tools/assistant already below when live)
     if (turnProgress && hasTurnContent(turnProgress)) {
@@ -2077,6 +2082,67 @@
     return div;
   }
 
+  function skillFromMessage(m) {
+    if (!m) return "";
+    return String(m.skill || "").trim();
+  }
+
+  function collectTurnSkills(endExclusive) {
+    const names = [];
+    const seen = new Set();
+    const end = endExclusive == null ? messages.length : endExclusive;
+    for (let i = end - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (!m) continue;
+      if (m.role === "user") break;
+      const name = skillFromMessage(m);
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        names.push(name);
+      }
+    }
+    names.reverse();
+    return names;
+  }
+
+  function skillCharmRow(names, live) {
+    if (!names || !names.length) return null;
+    const row = document.createElement("div");
+    row.className = live ? "skill-charms skill-charms-live" : "skill-charms";
+    for (const name of names) {
+      const chip = document.createElement("span");
+      chip.className = "skill-charm";
+      chip.title = "Skill loaded this turn";
+      chip.textContent = "✦ skill: " + name;
+      row.appendChild(chip);
+    }
+    return row;
+  }
+
+  function turnHasAssistantAfterLastUser() {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (!m) continue;
+      if (m.role === "user") return false;
+      if (m.role === "assistant") return true;
+    }
+    return false;
+  }
+
+  function paintPendingSkillCharms() {
+    if (!els.transcript) return;
+    const old = els.transcript.querySelector(".skill-charms-live");
+    if (old) old.remove();
+    if (turnHasAssistantAfterLastUser()) return;
+    const row = skillCharmRow(collectTurnSkills(), true);
+    if (!row) return;
+    if (els.turnCard && els.turnCard.parentElement === els.transcript) {
+      els.transcript.insertBefore(row, els.turnCard);
+    } else {
+      els.transcript.appendChild(row);
+    }
+  }
+
   function bubbleEl(m, opts) {
     const role = m.role || "assistant";
     if (role === "tool" || role === "thinking") {
@@ -2114,6 +2180,19 @@
     const timeEl = makeTimeEl(m.created_at);
     if (timeEl) meta.appendChild(timeEl);
     div.appendChild(meta);
+    if (role === "assistant") {
+      let idx = -1;
+      if (m.id) {
+        for (let i = messages.length - 1; i >= 0; i--) {
+          if (messages[i] && messages[i].id === m.id) {
+            idx = i;
+            break;
+          }
+        }
+      }
+      const charms = skillCharmRow(collectTurnSkills(idx >= 0 ? idx : messages.length), false);
+      if (charms) div.appendChild(charms);
+    }
 
     const body = document.createElement("div");
     body.className = "bubble-body";
@@ -2802,6 +2881,7 @@
     els.transcript.appendChild(bubbleEl(m));
     paintedTranscriptSig = transcriptPaintSig();
     paintTranscriptBoundary();
+    paintPendingSkillCharms();
     // While a turn is live, keep progress + live thinking under tools/harness.
     if (
       turnProgress &&
@@ -2905,6 +2985,92 @@
     } finally {
       syncInFlight = false;
       if (id === activeId && epoch === transcriptEpoch) maybeLoadOlder();
+    }
+  }
+
+  function paintQueue() {
+    if (!els.queueBar) return;
+    const items = queuedMessages || [];
+    if (!items.length) {
+      els.queueBar.hidden = true;
+      els.queueBar.innerHTML = "";
+      return;
+    }
+    els.queueBar.hidden = false;
+    const rows = items
+      .map((q) => {
+        const text = escapeHtml((q && q.content) || "(attachment)");
+        const kind = q && q.kind === "continuation" ? "continuation" : "queued";
+        const cancel = q && q.cancelable
+          ? `<button type="button" class="icon-btn queue-item-cancel" data-qid="${escapeHtml(q.id)}" title="Cancel queued message">×</button>`
+          : "";
+        return `<div class="queue-item"><span class="queue-item-text" title="${text}">${kind}: ${text}</span>${cancel}</div>`;
+      })
+      .join("");
+    els.queueBar.innerHTML =
+      `<div class="queue-bar-head">${items.length} queued</div>` + rows;
+    els.queueBar.querySelectorAll("[data-qid]").forEach((btn) => {
+      btn.onclick = () => cancelQueued(btn.getAttribute("data-qid"));
+    });
+  }
+
+  async function refreshQueue(id) {
+    if (!id || id !== activeId) return;
+    try {
+      const data = await api(`/api/sessions/${encodeURIComponent(id)}/queue`);
+      if (id !== activeId) return;
+      queuedMessages = (data && data.queue) || [];
+      paintQueue();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async function cancelQueued(qid) {
+    if (!activeId || !qid) return;
+    try {
+      await api(`/api/sessions/${encodeURIComponent(activeId)}/queue/${encodeURIComponent(qid)}`, {
+        method: "DELETE",
+      });
+      await refreshQueue(activeId);
+    } catch (err) {
+      alert((err && err.message) || String(err));
+    }
+  }
+
+  function transcriptHasFinalAssistant() {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (!m || m.role === "thinking" || isEphemeralClientMessage(m)) continue;
+      return m.role === "assistant" || m.role === "error";
+    }
+    return false;
+  }
+
+  async function recoverFinalAssistantIfMissing(id) {
+    if (!id || id !== activeId) return;
+    if (transcriptHasFinalAssistant()) return;
+    try {
+      const data = await api(
+        transcriptPaged
+          ? sessionTranscriptURL(id, { limit: TRANSCRIPT_POLL_LIMIT })
+          : `/api/sessions/${encodeURIComponent(id)}`
+      );
+      if (id !== activeId) return;
+      const tail = (data && data.messages) || [];
+      for (let i = 0; i < tail.length; i++) {
+        const m = tail[i];
+        if (!m || !m.id) continue;
+        if (m.role === "thinking" && m.id) {
+          if (!sessionThinking[id]) sessionThinking[id] = [];
+          if (!sessionThinking[id].some((x) => x.id === m.id)) {
+            sessionThinking[id].push(m);
+          }
+        }
+        appendMessage(m);
+      }
+    } catch {
+      /* SSE reconnect / next open will catch up */
     }
   }
 
@@ -3062,6 +3228,7 @@
       hydrateProgress(id);
       pollPeerConfirms(id);
       if (window.MarblePending) window.MarblePending.refresh(id);
+      refreshQueue(id);
     });
     es.addEventListener("hello", () => {
       if (id !== activeId) return;
@@ -3069,6 +3236,7 @@
       hydrateProgress(id);
       pollPeerConfirms(id);
       if (window.MarblePending) window.MarblePending.refresh(id);
+      refreshQueue(id);
     });
     es.onerror = () => {
       // Browser will auto-reconnect; while down, keep polling if a turn is live.
@@ -3114,9 +3282,8 @@
         setBusyPoll(busy);
         if (!busy) {
           setStatus(data.turn.phase === "error" ? "error" : "idle");
-          // Final assistant may have been dropped from the SSE buffer or lost
-          // during a reconnect — always reconcile when the turn ends.
-          syncTranscript(id);
+          recoverFinalAssistantIfMissing(id);
+          refreshQueue(id);
         }
         setComposerEnabled(!!activeId);
         if (window.MarbleSessionInfo) window.MarbleSessionInfo.refreshIfSession(id);
@@ -3131,8 +3298,14 @@
         else if (!(turnProgress && turnProgress.active)) setStatus(data.status || "idle");
         setComposerEnabled(!!activeId);
         if (data.status === "closed") refreshSessions();
-        if (data.status === "idle") syncTranscript(id);
+        if (data.status === "idle") {
+          recoverFinalAssistantIfMissing(id);
+          refreshQueue(id);
+        }
         if (window.MarbleSessionInfo) window.MarbleSessionInfo.refreshIfSession(id);
+      } else if (data.type === "queue") {
+        queuedMessages = Array.isArray(data.queue) ? data.queue : [];
+        paintQueue();
       } else if (data.type === "error") {
         appendMessage({
           id: "err-" + Date.now(),
@@ -3143,7 +3316,7 @@
         busy = false;
         setBusyPoll(false);
         setComposerEnabled(!!activeId);
-        syncTranscript(id);
+        recoverFinalAssistantIfMissing(id);
         if (window.MarbleSessionInfo) window.MarbleSessionInfo.refreshIfSession(id);
       } else if (data.type === "tool" && data.tool) {
         if (data.tool.phase === "start" && !(turnProgress && turnProgress.active)) {
@@ -3316,6 +3489,8 @@
     stagedAttachments = [];
     attachUploading = 0;
     pendingUploads = [];
+    queuedMessages = [];
+    paintQueue();
     renderStage();
     const me = data.model_effective || {};
     activeCapImages = !!(me.capabilities && me.capabilities.images);
@@ -3328,6 +3503,7 @@
     if (sum.status !== "closed") {
       connectEvents(id);
       if (busy) setBusyPoll(true);
+      refreshQueue(id);
       pollPeerConfirms(id);
       setConfirmPoll(true);
     } else if (es) {
@@ -3850,7 +4026,7 @@
   }
 
   async function stageFiles(fileList) {
-    if (!activeId || busy) return;
+    if (!activeId) return;
     const files = Array.from(fileList || []).filter(Boolean);
     if (!files.length) return;
     for (const file of files) {
@@ -4281,7 +4457,7 @@
       await runSlashCommand(content);
       return;
     }
-    if (!activeId || busy || attachUploading > 0) return;
+    if (!activeId || attachUploading > 0) return;
     if (agentRouteSelected()) {
       try {
         await persistAgentCwd({ includeSuggestion: true });
@@ -4301,10 +4477,13 @@
     renderStage();
     // Sending re-engages follow mode so the new turn stays in view.
     transcriptPinnedToBottom = true;
-    busy = true;
-    setBusyPoll(true);
+    const wasBusy = busy;
+    if (!wasBusy) {
+      busy = true;
+      setBusyPoll(true);
+      setStatus("running");
+    }
     setComposerEnabled(true);
-    setStatus("running");
     try {
       const payload = { content, attachment_ids: ids };
       if (pendingRoutePreset) {
@@ -4312,14 +4491,23 @@
         pendingRoutePreset = "";
         paintRouteChip();
       }
-      await api(`/api/sessions/${activeId}/messages`, {
+      const res = await api(`/api/sessions/${activeId}/messages`, {
         method: "POST",
         body: JSON.stringify(payload),
       });
+      if (res && res.status === "queued") {
+        if (!wasBusy) {
+          busy = false;
+          setBusyPoll(false);
+        }
+        await refreshQueue(activeId);
+      }
     } catch (err) {
-      busy = false;
-      setBusyPoll(false);
-      setStatus("error");
+      if (!wasBusy) {
+        busy = false;
+        setBusyPoll(false);
+        setStatus("error");
+      }
       stagedAttachments = pending;
       renderStage();
       appendMessage({ id: "err-" + Date.now(), role: "error", content: err.message });

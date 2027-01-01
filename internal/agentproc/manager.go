@@ -73,6 +73,9 @@ type Manager struct {
 	// Notify (optional) is called with the session id after a background task
 	// starts or finishes, outside the lock (live UI chips). Set before first use.
 	Notify func(sessionID string)
+	// OnFinish (optional) is called after a background task reaches a terminal
+	// status, outside the lock. Set before first use.
+	OnFinish func(sessionID, taskID string)
 }
 
 // New loads config from memory root and binds workspace jail.
@@ -686,8 +689,6 @@ func (m *Manager) finishTask(t *Task, st Status, code *int, res *Result, errMsg 
 		m.mu.Unlock()
 		return
 	}
-	defer m.notify(t.SessionID)
-	defer m.mu.Unlock()
 	t.Status = st
 	t.ExitCode = code
 	t.Result = res
@@ -697,6 +698,12 @@ func (m *Manager) finishTask(t *Task, st Status, code *int, res *Result, errMsg 
 	t.cancel = nil
 	if t.done != nil {
 		close(t.done)
+	}
+	sessionID, taskID := t.SessionID, t.ID
+	m.mu.Unlock()
+	m.notify(sessionID)
+	if m.OnFinish != nil && sessionID != "" && taskID != "" {
+		m.OnFinish(sessionID, taskID)
 	}
 }
 

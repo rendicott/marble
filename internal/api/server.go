@@ -381,6 +381,14 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 		s.handleSessionPending(w, r, id)
 		return
 	}
+	if len(parts) == 2 && parts[1] == "queue" {
+		s.handleSessionQueue(w, r, id)
+		return
+	}
+	if len(parts) == 3 && parts[1] == "queue" {
+		s.handleSessionQueueCancel(w, r, id, parts[2])
+		return
+	}
 	if len(parts) == 2 && parts[1] == "stop" {
 		s.handleSessionStop(w, r, id)
 		return
@@ -784,12 +792,17 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request, id strin
 		actor = &session.Actor{Email: u.Email, Name: u.Name, Sub: u.Sub}
 	}
 	opts := session.TurnOpts{AgentPresetID: strings.TrimSpace(body.AgentPresetID)}
-	if err := s.Registry.PostUserMessageWithOpts(id, body.Content, actor, body.AttachmentIDs, opts); err != nil {
-		if session.IsBusy(err) {
-			http.Error(w, "session busy", http.StatusConflict)
-			return
-		}
+	queued, item, err := s.Registry.PostOrEnqueueUser(id, body.Content, actor, body.AttachmentIDs, opts)
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if queued {
+		writeJSON(w, http.StatusAccepted, map[string]interface{}{
+			"status": "queued",
+			"id":     item.ID,
+			"item":   item,
+		})
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "accepted"})

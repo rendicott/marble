@@ -42,6 +42,11 @@
             Show snoozed
             <span id="clerk-snoozed-badge" class="clerk-snoozed-badge" hidden></span>
           </label>
+          <label class="clerk-purge muted" title="Delete closed sessions idle longer than this many days">
+            <input type="number" id="clerk-purge-days" min="1" step="1" value="30" aria-label="Stale after days" />
+            <span>d</span>
+            <button type="button" id="clerk-purge" class="icon-btn clerk-purge-btn danger">Purge stale</button>
+          </label>
           <button type="button" id="clerk-refresh" class="icon-btn" title="Refresh idle summaries">↻</button>
           <button type="button" id="clerk-close" class="icon-btn" title="Close">×</button>
         </div>
@@ -345,6 +350,7 @@
         </div>
         <!-- Continuations / background tasks this session is waiting on (pending.js) -->
         <div id="pending-bar" class="pending-bar" hidden aria-live="polite"></div>
+        <div id="queue-bar" class="queue-bar" hidden aria-live="polite"></div>
         <div id="attach-stage" class="attach-stage" hidden></div>
         <p id="attach-warn" class="attach-warn muted" hidden></p>
         <div class="composer-row">

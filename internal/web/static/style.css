@@ -1082,6 +1082,32 @@ a.icon-btn {
   background: var(--assistant);
   border: 1px solid var(--border);
 }
+.skill-charms {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin: 0 0 0.35rem;
+}
+.skill-charms-live {
+  align-self: flex-start;
+  margin: 0.15rem 0 0.35rem;
+}
+.skill-charm {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.72rem;
+  font-family: var(--mono);
+  color: var(--muted);
+  background: var(--chip);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.08rem 0.45rem;
+  line-height: 1.35;
+}
 .bubble.tool {
   align-self: flex-start;
   background: var(--tool);
@@ -3523,6 +3549,30 @@ button.tip {
   cursor: pointer;
   user-select: none;
 }
+.clerk-purge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-size: 0.78rem;
+  margin-right: 0.25rem;
+  user-select: none;
+}
+.clerk-purge input[type="number"] {
+  width: 3.2rem;
+  padding: 0.15rem 0.3rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 0.78rem;
+}
+.clerk-purge-btn.danger,
+.clerk-modal .icon-btn.danger {
+  color: var(--danger-text);
+}
+.clerk-purge-btn:disabled {
+  opacity: 0.45;
+}
 .clerk-status {
   padding: 0.4rem 0.85rem;
   font-size: 0.8rem;
@@ -3771,6 +3821,46 @@ button.tip {
 .theme-swatch[data-theme-choice="oled"] .sw-bar i:nth-child(1) { background: #22d3ee; }
 .theme-swatch[data-theme-choice="oled"] .sw-bar i:nth-child(2) { background: #2dd4bf; }
 .theme-swatch[data-theme-choice="oled"] .sw-bar i:nth-child(3) { background: #0a0a0a; }
+
+/* Queued chat messages waiting for the current turn */
+.queue-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  margin: 0 0 0.4rem;
+  padding: 0 0.1rem;
+}
+.queue-bar-head {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.72rem;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.queue-item {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+  background: var(--chip);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.2rem 0.45rem;
+  font-size: 0.8rem;
+}
+.queue-item-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.queue-item-cancel {
+  flex: none;
+}
 
 /* Continuation / background-task chips (pending.js) */
 .pending-bar {
