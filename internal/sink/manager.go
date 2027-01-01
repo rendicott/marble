@@ -56,6 +56,7 @@ type turnBuf struct {
 	kindHint         string
 	userContinuation bool
 	lastUser         string
+	skills           []string
 }
 
 // Manager fans turn-complete events out to configured sinks (ADR-0028).
@@ -303,6 +304,13 @@ func (m *Manager) HandleEvent(s *session.Session, ev session.Event) {
 				}
 				buf.assistant = ev.Message.Content
 				buf.sawAssistant = true
+			case "tool":
+				if skill := strings.TrimSpace(ev.Message.Skill); skill != "" {
+					if !buf.inTurn {
+						resetBufLocked(buf, sid)
+					}
+					buf.skills = appendUniqueSkill(buf.skills, skill)
+				}
 			}
 		}
 	case "error":
@@ -339,6 +347,15 @@ func resetBufLocked(buf *turnBuf, sid string) {
 	}
 }
 
+func appendUniqueSkill(skills []string, name string) []string {
+	for _, s := range skills {
+		if s == name {
+			return skills
+		}
+	}
+	return append(skills, name)
+}
+
 func (m *Manager) finishTurn(s *session.Session, buf *turnBuf) {
 	title, modelID, model := s.MetaSnapshot()
 	kind := classify(buf, title)
@@ -364,6 +381,7 @@ func (m *Manager) finishTurn(s *session.Session, buf *turnBuf) {
 		Message:      msg,
 		Preview:      PreviewOf(msg),
 		Timestamp:    time.Now(),
+		Skills:       append([]string(nil), buf.skills...),
 	}
 	if ev.ModelID == "" {
 		ev.ModelID = model

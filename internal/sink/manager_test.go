@@ -133,6 +133,25 @@ func TestSessionOverrideOff(t *testing.T) {
 	}
 }
 
+func TestManagerCollectsSkills(t *testing.T) {
+	cfg := Config{Sinks: []SinkSpec{{
+		ID: "wh", Type: "webhook", Enabled: true, URL: "http://127.0.0.1:1", Template: "x",
+	}}}
+	cfg.Normalize()
+	m := NewManager(cfg, "", "")
+	s := testSession("s-skill", "t")
+	m.HandleEvent(s, session.Event{Type: "message", Message: &session.Message{Role: "user", Content: "go"}})
+	m.HandleEvent(s, session.Event{Type: "message", Message: &session.Message{Role: "tool", ToolName: "skill_load", Skill: "grok-usage"}})
+	m.HandleEvent(s, session.Event{Type: "message", Message: &session.Message{Role: "tool", ToolName: "skill_load", Skill: "grok-usage"}})
+	m.HandleEvent(s, session.Event{Type: "message", Message: &session.Message{Role: "tool", ToolName: "skill_load", Skill: "marble-web-ui"}})
+	m.mu.Lock()
+	got := append([]string(nil), m.bufs[s.ID].skills...)
+	m.mu.Unlock()
+	if len(got) != 2 || got[0] != "grok-usage" || got[1] != "marble-web-ui" {
+		t.Fatalf("skills %v", got)
+	}
+}
+
 func TestSessionOverrideOn(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

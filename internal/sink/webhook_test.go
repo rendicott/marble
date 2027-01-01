@@ -69,6 +69,21 @@ func TestStdoutJSON(t *testing.T) {
 	if !strings.Contains(buf.String(), `"session_id":"s"`) {
 		t.Fatalf("%s", buf.String())
 	}
+	if strings.Contains(buf.String(), `"skills"`) {
+		t.Fatalf("empty skills should omit: %s", buf.String())
+	}
+}
+
+func TestStdoutJSONSkills(t *testing.T) {
+	var buf strings.Builder
+	spec := SinkSpec{ID: "dbg", Type: "stdout", Format: "json"}
+	ev := TurnEvent{SessionID: "s", Kind: "complete", Preview: "p", Skills: []string{"grok-usage"}}
+	if err := deliverStdout(&buf, spec, ev); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), `"skills":["grok-usage"]`) {
+		t.Fatalf("%s", buf.String())
+	}
 }
 
 func TestConfigLoadMissing(t *testing.T) {

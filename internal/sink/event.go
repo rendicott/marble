@@ -22,6 +22,8 @@ type TurnEvent struct {
 	DeepLink       string    `json:"deep_link"`
 	Timestamp      time.Time `json:"timestamp"`
 	IdempotencyKey string    `json:"idempotency_key,omitempty"`
+	// Skills lists skill_load names that succeeded during the turn.
+	Skills []string `json:"skills,omitempty"`
 }
 
 // KnownKinds is the allow-list used by filters and the Settings UI.

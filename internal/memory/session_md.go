@@ -60,6 +60,9 @@ type TranscriptMessage struct {
 	// Refs name the continuation / background task / agent task a tool call created,
 	// so the UI can show a live chip after a reload. Stored as a base64 JSON comment.
 	Refs []TranscriptRef `json:"refs,omitempty"`
+	// Skill is the skill_load name when that call succeeded, so the chat charm
+	// survives a reload. Stored as an HTML comment on the tool row.
+	Skill string `json:"skill,omitempty"`
 	// ModelOmit, when set (overage-rescue), keeps the text in the transcript but
 	// out of the model projection. ModelStub replaces the model-visible body.
 	ModelOmit string `json:"model_omit,omitempty"`
@@ -171,6 +174,9 @@ func EncodeSession(doc *SessionDoc) string {
 				if raw, err := json.Marshal(m.Refs); err == nil {
 					fmt.Fprintf(&b, "<!-- refs_b64: %s -->\n", stdb64.StdEncoding.EncodeToString(raw))
 				}
+			}
+			if skill := strings.TrimSpace(m.Skill); skill != "" && !strings.Contains(skill, "--") && !strings.ContainsAny(skill, "<>\n\r") {
+				fmt.Fprintf(&b, "<!-- skill: %s -->\n", skill)
 			}
 		default:
 			fmt.Fprintf(&b, "## %s · %s\n", ts, m.Role)
@@ -470,6 +476,8 @@ func applyHTMLMeta(cur *TranscriptMessage, trim string) {
 			if raw := decodePresentationB64(val); raw != "" && json.Unmarshal([]byte(raw), &refs) == nil {
 				cur.Refs = refs
 			}
+		case "skill":
+			cur.Skill = val
 		case "model_omit":
 			cur.ModelOmit = val
 		case "model_stub_b64":
