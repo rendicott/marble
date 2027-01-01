@@ -19,12 +19,15 @@
     showClosed: document.getElementById("clerk-show-closed"),
     showSnoozed: document.getElementById("clerk-show-snoozed"),
     snoozedBadge: document.getElementById("clerk-snoozed-badge"),
+    purgeDays: document.getElementById("clerk-purge-days"),
+    purge: document.getElementById("clerk-purge"),
   };
 
   let open = false;
   let pollTimer = null;
   let loading = false;
   let menuEl = null;
+  let keepStatusUntil = 0;
 
   function api(path, opts) {
     if (window.MarbleAPI && typeof window.MarbleAPI.api === "function") {
@@ -246,7 +249,7 @@
       const data = await api("/api/clerk" + q);
       renderRows(data.sessions || []);
       updateSnoozedBadge(data.snoozed_count || 0);
-      if (els.status) {
+      if (els.status && Date.now() > keepStatusUntil) {
         els.status.hidden = true;
         els.status.textContent = "";
       }
@@ -287,6 +290,56 @@
     closeMenu();
     if (els.modal) els.modal.hidden = true;
     stopPoll();
+  }
+
+  function showStatus(msg, holdMs) {
+    if (!els.status) return;
+    els.status.hidden = false;
+    els.status.textContent = msg;
+    keepStatusUntil = Date.now() + (holdMs || 4000);
+  }
+
+  function purgeDaysValue() {
+    const n = parseInt(els.purgeDays && els.purgeDays.value, 10);
+    if (!n || n <= 0) return 0;
+    return n;
+  }
+
+  async function doPurgeStale() {
+    const days = purgeDaysValue();
+    if (!days) {
+      showStatus("Purge days must be > 0");
+      return;
+    }
+    if (els.purge) els.purge.disabled = true;
+    try {
+      const preview = await api("/api/clerk/purge", {
+        method: "POST",
+        body: JSON.stringify({ days, dry_run: true }),
+      });
+      const n = (preview && (preview.count || (preview.ids && preview.ids.length))) || 0;
+      if (!n) {
+        showStatus("No closed sessions stale > " + days + " days");
+        return;
+      }
+      if (!confirm("Delete " + n + " sessions stale > " + days + " days?")) return;
+      const res = await api("/api/clerk/purge", {
+        method: "POST",
+        body: JSON.stringify({ days, dry_run: false }),
+      });
+      const deleted = (res && (res.deleted || res.count)) || 0;
+      if (window.MarbleAPI && typeof window.MarbleAPI.refreshSessions === "function") {
+        try {
+          await window.MarbleAPI.refreshSessions();
+        } catch (_) {}
+      }
+      await load();
+      showStatus("Purged " + deleted + " session" + (deleted === 1 ? "" : "s") + " stale > " + days + " days");
+    } catch (e) {
+      showStatus("Purge failed: " + (e.message || e));
+    } finally {
+      if (els.purge) els.purge.disabled = false;
+    }
   }
 
   async function doRefresh() {
@@ -347,6 +400,9 @@
   }
   if (els.refresh) {
     els.refresh.addEventListener("click", () => doRefresh());
+  }
+  if (els.purge) {
+    els.purge.addEventListener("click", () => doPurgeStale());
   }
   if (els.showClosed) {
     els.showClosed.addEventListener("change", () => load());

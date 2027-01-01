@@ -862,6 +862,82 @@ func nullStr(n sql.NullString) string {
 	return ""
 }
 
+// PurgeResult is the outcome of a stale-session purge (or dry run).
+type PurgeResult struct {
+	Days    int      `json:"days"`
+	DryRun  bool     `json:"dry_run"`
+	Count   int      `json:"count"`
+	Deleted int      `json:"deleted"`
+	IDs     []string `json:"ids"`
+}
+
+// PurgeStale deletes (or previews) sessions whose clerk idle clock is older
+// than days. By default only closed sessions are targeted; includeActive also
+// includes idle non-closed sessions. Busy and system sessions are always skipped.
+func (m *Manager) PurgeStale(days int, dryRun, includeActive bool) (PurgeResult, error) {
+	out := PurgeResult{Days: days, DryRun: dryRun, IDs: []string{}}
+	if days <= 0 {
+		return out, fmt.Errorf("days must be > 0")
+	}
+	if m == nil || m.DB == nil || !m.DB.Writable() {
+		return out, fmt.Errorf("clerk unavailable")
+	}
+	cands, err := m.DB.ListStaleSessions(days, includeActive)
+	if err != nil {
+		return out, err
+	}
+	kindByID := map[string]string{}
+	statusByID := map[string]string{}
+	busyByID := map[string]bool{}
+	if m.Reg != nil {
+		for _, sum := range m.Reg.List() {
+			kindByID[sum.ID] = sum.Kind
+			statusByID[sum.ID] = sum.Status
+			busy := sum.Busy
+			if live, ok := m.Reg.Get(sum.ID); ok {
+				busy = live.IsBusy()
+			}
+			busyByID[sum.ID] = busy
+		}
+	}
+	ids := make([]string, 0, len(cands))
+	for _, c := range cands {
+		if kindByID[c.ID] == "system" {
+			continue
+		}
+		if busyByID[c.ID] {
+			continue
+		}
+		status := c.Status
+		if s, ok := statusByID[c.ID]; ok && s != "" {
+			status = s
+		}
+		if !includeActive && status != "closed" {
+			continue
+		}
+		ids = append(ids, c.ID)
+	}
+	out.IDs = ids
+	out.Count = len(ids)
+	if dryRun || len(ids) == 0 {
+		return out, nil
+	}
+	if err := m.DB.DeleteSessionsByID(ids); err != nil {
+		return out, err
+	}
+	for _, id := range ids {
+		_, _ = m.DB.DeleteSessionBlobs(id)
+		_, _ = m.DB.DeleteSessionAttachments(id)
+		_ = m.DB.DeleteSessionSearch(id)
+		_ = m.DB.DeleteClerkState(id)
+	}
+	if m.Reg != nil {
+		m.Reg.ForgetSessions(ids)
+	}
+	out.Deleted = len(ids)
+	return out, nil
+}
+
 func sortRows(rows []Row) {
 	// KD2 + snooze: active snoozes always last (soonest wake first among them).
 	// Then needs_user longest idle, idle longest idle, working most recently updated.

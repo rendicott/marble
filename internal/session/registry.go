@@ -200,7 +200,7 @@ func (r *Registry) create(title, kind, parentID string) *Session {
 		s.TitleCustom = true
 	}
 	s.dirty = true
-	s.searchFlush = r.flushSearch
+	r.bindSession(s)
 	r.mu.Lock()
 	r.sessions[id] = s
 	r.mu.Unlock()
@@ -225,6 +225,18 @@ func (r *Registry) availableDefaultModelID() string {
 func (r *Registry) notifyOpen(s *Session) {
 	if r != nil && r.OnSessionOpen != nil && s != nil {
 		r.OnSessionOpen(s)
+	}
+}
+
+func (r *Registry) bindSession(s *Session) {
+	if r == nil || s == nil {
+		return
+	}
+	s.searchFlush = r.flushSearch
+	s.onIdle = func() {
+		if r.runner != nil {
+			r.runner.submitNextQueued(s)
+		}
 	}
 }
 
@@ -351,7 +363,7 @@ func (r *Registry) ensureLoaded(id string, coldTrim bool) (*Session, error) {
 	}
 	s := newSession(doc.ID, doc.Title)
 	s.LoadFromDoc(doc)
-	s.searchFlush = r.flushSearch
+	r.bindSession(s)
 	if r.sqldb != nil && r.sqldb.Writable() {
 		if cid, err := r.sqldb.GetSessionComputerID(id); err == nil {
 			s.ComputerID = cid
@@ -510,10 +522,52 @@ func (r *Registry) PostUserMessageWithOpts(id, text string, actor *Actor, attach
 }
 
 func (r *Registry) postUserMessageOpts(s *Session, text string, actor *Actor, attachmentIDs []string, opts TurnOpts) error {
-	if !r.runner.postMessage(s, text, false, actor, opts, attachmentIDs) {
-		return errBusy
+	_, _, err := r.postOrEnqueueUser(s, text, actor, attachmentIDs, opts)
+	return err
+}
+
+// PostOrEnqueueUser starts a turn, or queues the message when a turn is busy.
+func (r *Registry) PostOrEnqueueUser(id, text string, actor *Actor, attachmentIDs []string, opts TurnOpts) (queued bool, item QueuedMessage, err error) {
+	s, err := r.EnsureLoaded(id)
+	if err != nil {
+		return false, QueuedMessage{}, err
 	}
-	return nil
+	if s.Status == "closed" {
+		return false, QueuedMessage{}, fmt.Errorf("session is closed")
+	}
+	return r.postOrEnqueueUser(s, text, actor, attachmentIDs, opts)
+}
+
+func (r *Registry) postOrEnqueueUser(s *Session, text string, actor *Actor, attachmentIDs []string, opts TurnOpts) (bool, QueuedMessage, error) {
+	if r.runner.postMessage(s, text, false, actor, opts, attachmentIDs) {
+		return false, QueuedMessage{}, nil
+	}
+	if s.Status == "closed" {
+		return false, QueuedMessage{}, fmt.Errorf("session is closed")
+	}
+	item, err := r.runner.enqueueMessage(s, text, false, actor, opts, attachmentIDs)
+	if err != nil {
+		return false, QueuedMessage{}, err
+	}
+	return true, item, nil
+}
+
+// ListQueued returns messages waiting for the current turn.
+func (r *Registry) ListQueued(id string) ([]QueuedMessage, error) {
+	s, err := r.EnsureLoadedNoTrim(id)
+	if err != nil {
+		return nil, err
+	}
+	return s.QueuedMessages(), nil
+}
+
+// CancelQueued drops a waiting user message.
+func (r *Registry) CancelQueued(id, queueID string) error {
+	s, err := r.EnsureLoadedNoTrim(id)
+	if err != nil {
+		return err
+	}
+	return s.CancelQueued(queueID)
 }
 
 // LogActorEventEmail records an attributed operator action (ADR-0017 Q17).
@@ -955,10 +1009,8 @@ func (r *Registry) RunMaintenance() (pruned, blobs int, err error) {
 		}
 		// ADR-0023: drop clerk dashboard state with the pruned session
 		_ = r.sqldb.DeleteClerkState(id)
-		// remove from disk index but keep md files
-		r.mu.Lock()
-		delete(r.diskIndex, id)
-		r.mu.Unlock()
+		_ = r.sqldb.DeleteSessionSearch(id)
+		r.forgetSession(id)
 	}
 	if n, e := r.sqldb.GCStagedAttachments(0); e == nil {
 		blobs += n
@@ -970,6 +1022,29 @@ func (r *Registry) RunMaintenance() (pruned, blobs int, err error) {
 		err = e
 	}
 	return pruned, blobs, err
+}
+
+// forgetSession drops a session from the live map and disk index. Markdown
+// files are left in place.
+func (r *Registry) forgetSession(id string) {
+	if r == nil || id == "" {
+		return
+	}
+	r.mu.Lock()
+	delete(r.sessions, id)
+	delete(r.diskIndex, id)
+	r.mu.Unlock()
+}
+
+// ForgetSessions unloads purged sessions from memory so List() cannot revive them
+// from the disk index. Markdown files are left in place.
+func (r *Registry) ForgetSessions(ids []string) {
+	if r == nil {
+		return
+	}
+	for _, id := range ids {
+		r.forgetSession(id)
+	}
 }
 
 var errBusy = fmt.Errorf("session busy")

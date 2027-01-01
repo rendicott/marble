@@ -84,6 +84,26 @@ func (s *Server) handleClerk(w http.ResponseWriter, r *http.Request) {
 			"snoozed_until": until,
 			"cleared":       until == "",
 		})
+	case path == "purge" && r.Method == http.MethodPost:
+		var body struct {
+			Days          int  `json:"days"`
+			DryRun        bool `json:"dry_run"`
+			IncludeActive bool `json:"include_active"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		if body.Days <= 0 {
+			http.Error(w, "days must be > 0", http.StatusBadRequest)
+			return
+		}
+		res, err := s.Clerk.PurgeStale(body.Days, body.DryRun, body.IncludeActive)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}

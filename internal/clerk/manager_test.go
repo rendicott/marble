@@ -5,7 +5,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rendicott/marble/internal/db"
 	"github.com/rendicott/marble/internal/model"
+	"github.com/rendicott/marble/internal/session"
 )
 
 func TestHeuristicNeedsUser(t *testing.T) {
@@ -156,5 +158,82 @@ func TestParseSumOut(t *testing.T) {
 	}
 	if out.Summary != "from reasoning" {
 		t.Fatalf("%+v", out)
+	}
+}
+
+func TestPurgeStale(t *testing.T) {
+	d, err := db.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	reg := session.NewRegistry(nil, nil, d, "", "")
+	m := New(d, reg, nil, nil)
+
+	now := time.Now().UTC()
+	old := now.AddDate(0, 0, -40).Format(time.RFC3339)
+	recent := now.AddDate(0, 0, -1).Format(time.RFC3339)
+	if err := d.UpsertSession(db.SessionRow{
+		ID: "purgeme001", Title: "old closed", Status: "closed",
+		CreatedAt: old, UpdatedAt: old, ClosedAt: sql.NullString{String: old, Valid: true},
+		MDPath: "session/purgeme001.md",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpsertSession(db.SessionRow{
+		ID: "keepfresh1", Title: "fresh closed", Status: "closed",
+		CreatedAt: recent, UpdatedAt: recent, ClosedAt: sql.NullString{String: recent, Valid: true},
+		MDPath: "session/keepfresh1.md",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpsertSession(db.SessionRow{
+		ID: "keepactive", Title: "old active", Status: "active",
+		CreatedAt: old, UpdatedAt: old,
+		MDPath: "session/keepactive.md",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := m.PurgeStale(0, true, false); err == nil {
+		t.Fatal("days <= 0 should fail")
+	}
+
+	preview, err := m.PurgeStale(30, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preview.Count != 1 || len(preview.IDs) != 1 || preview.IDs[0] != "purgeme001" || preview.Deleted != 0 {
+		t.Fatalf("preview %+v", preview)
+	}
+
+	res, err := m.PurgeStale(30, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Deleted != 1 || res.Count != 1 || len(res.IDs) != 1 || res.IDs[0] != "purgeme001" {
+		t.Fatalf("purge %+v", res)
+	}
+	left, err := d.ListSessions(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]bool{}
+	for _, s := range left {
+		ids[s.ID] = true
+	}
+	if ids["purgeme001"] {
+		t.Fatal("stale closed session should be deleted")
+	}
+	if !ids["keepfresh1"] || !ids["keepactive"] {
+		t.Fatalf("kept sessions missing: %+v", ids)
+	}
+
+	withActive, err := m.PurgeStale(30, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withActive.Count != 1 || withActive.IDs[0] != "keepactive" {
+		t.Fatalf("include_active preview %+v", withActive)
 	}
 }

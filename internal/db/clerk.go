@@ -241,3 +241,76 @@ func (d *DB) SetClerkSnooze(sessionID string, until *string) error {
 func (d *DB) ClearClerkSnooze(sessionID string) error {
 	return d.SetClerkSnooze(sessionID, nil)
 }
+
+// StaleSession is a session whose clerk idle clock is older than a cutoff.
+type StaleSession struct {
+	ID           string
+	Status       string
+	LastActivity string
+}
+
+// clerkLastActivitySQL matches clerk idle_for_sec: idle_since when set, else
+// sessions.updated_at (RFC3339 UTC string compare).
+const clerkLastActivitySQL = `CASE
+	WHEN c.idle_since IS NOT NULL AND TRIM(c.idle_since) != '' THEN c.idle_since
+	ELSE s.updated_at
+END`
+
+// ListStaleSessions returns sessions whose last activity is older than days.
+// days must be > 0. When includeActive is false, only closed sessions are returned.
+func (d *DB) ListStaleSessions(days int, includeActive bool) ([]StaleSession, error) {
+	if days <= 0 {
+		return nil, fmt.Errorf("days must be > 0")
+	}
+	if !d.Writable() {
+		return nil, fmt.Errorf("db not writable")
+	}
+	cutoff := time.Now().UTC().AddDate(0, 0, -days).Format(time.RFC3339)
+	q := `
+		SELECT s.id, s.status, ` + clerkLastActivitySQL + ` AS last_activity
+		FROM sessions s
+		LEFT JOIN clerk_session_state c ON c.session_id = s.id
+		WHERE ` + clerkLastActivitySQL + ` < ?`
+	if !includeActive {
+		q += ` AND s.status = 'closed'`
+	}
+	q += ` ORDER BY last_activity ASC, s.id ASC`
+	rows, err := d.SQL.Query(q, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []StaleSession
+	for rows.Next() {
+		var row StaleSession
+		if err := rows.Scan(&row.ID, &row.Status, &row.LastActivity); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+// DeleteSessionsByID removes session rows, events, and clerk state for ids.
+// Markdown files on disk are left in place (same as PruneClosed).
+func (d *DB) DeleteSessionsByID(ids []string) error {
+	if !d.Writable() {
+		return fmt.Errorf("db not writable")
+	}
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, err := d.SQL.Exec(`DELETE FROM session_events WHERE session_id=?`, id); err != nil {
+			return err
+		}
+		if _, err := d.SQL.Exec(`DELETE FROM sessions WHERE id=?`, id); err != nil {
+			return err
+		}
+		if _, err := d.SQL.Exec(`DELETE FROM clerk_session_state WHERE session_id=?`, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
