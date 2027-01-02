@@ -19,8 +19,10 @@ type agentProcArgs struct {
 	Model           string      `json:"model"`
 	ExtraArgs       []string    `json:"extra_args"`
 	Background      bool        `json:"background"`
-	TaskID          string      `json:"task_id"` // poll existing bg agent task
-	Detail          bool        `json:"detail"`  // include full command/prompt on poll
+	Wait            *bool       `json:"wait"`             // unset with background=true means wait (default true)
+	WaitTimeoutSec  int         `json:"wait_timeout_sec"` // optional cap on how long the tool blocks
+	TaskID          string      `json:"task_id"`          // poll existing bg agent task
+	Detail          bool        `json:"detail"`           // include full command/prompt on poll
 	Kill            bool        `json:"kill"`
 	Context         interface{} `json:"context"`
 	ContextMaxChars int         `json:"context_max_chars"`
@@ -99,13 +101,28 @@ func (r *Registry) callAgentProcess(argsJSON string, tc *TurnContext) (string, e
 		req.ContextMarker = marker
 	}
 
-	// Prefer background for multi-minute agent runs so the Marble turn is not blocked.
 	if a.Background {
+		wait := true
+		if a.Wait != nil {
+			wait = *a.Wait
+		}
+		if wait {
+			req.OnRegistered = func(id string) { r.MarkAgentAwaited(id) }
+		}
 		t, err := r.Agents.StartBackground(sessionID, req)
 		if err != nil {
+			if t != nil {
+				r.ClearAgentAwaited(t.ID)
+			}
 			return "", err
 		}
-		// First response includes command once; subsequent polls omit unless detail=true
+		if wait {
+			r.MarkAgentAwaited(t.ID)
+			defer r.ClearAgentAwaited(t.ID)
+			return r.waitAgentTask(t.ID, a, tc)
+		}
+		// Detached: return immediately. First response includes command once;
+		// subsequent polls omit unless detail=true.
 		return mustJSON(map[string]interface{}{
 			"agent_task_id":  t.ID,
 			"status":         t.Status,
@@ -119,7 +136,8 @@ func (r *Registry) callAgentProcess(argsJSON string, tc *TurnContext) (string, e
 			"poll": map[string]string{
 				"task_id": t.ID,
 			},
-			"note": "Background agent started. Poll with {\"task_id\":\"" + t.ID + "\"} (omit full command after first poll). " +
+			"note": "Background agent started detached (wait:false). The harness posts a completion callback when it finishes — do not poll in a loop and do not call schedule_continuation for this task. " +
+				"Optional progress check: {\"task_id\":\"" + t.ID + "\"}. " +
 				"Judge progress by progress.alive / alive_age_sec / phase / signals, not by identical poll text or missing file writes " +
 				"(long reasoning before the first edit is normal). Kill only if stuck_hint (every signal quiet for stuck_after_sec; see stuck_reason). " +
 				"Kill: {\"task_id\":\"" + t.ID + "\",\"kill\":true}. Prefer shorter prompts + medium effort.",
@@ -136,6 +154,68 @@ func (r *Registry) callAgentProcess(argsJSON string, tc *TurnContext) (string, e
 		return "", err
 	}
 	return mustJSON(res), nil
+}
+
+// waitAgentTask blocks until the background task finishes, the wait deadline, or the turn ctx.
+// It does not kill the child on deadline or cancel.
+func (r *Registry) waitAgentTask(taskID string, a agentProcArgs, tc *TurnContext) (string, error) {
+	waitFor := r.Agents.ClampTimeout(a.TimeoutSec)
+	if a.WaitTimeoutSec > 0 {
+		waitFor = time.Duration(a.WaitTimeoutSec) * time.Second
+	}
+	timer := time.NewTimer(waitFor)
+	defer timer.Stop()
+
+	var turnDone <-chan struct{}
+	if tc != nil && tc.Ctx != nil {
+		turnDone = tc.Ctx.Done()
+	}
+	done := r.Agents.Done(taskID)
+
+	select {
+	case <-done:
+		return r.finishedAgentWaitView(taskID)
+	case <-timer.C:
+		if finished, out, err := r.agentWaitIfDone(taskID); finished {
+			return out, err
+		}
+		return r.runningAgentWaitView(taskID, "still running; the harness will post a callback when it finishes")
+	case <-turnDone:
+		if finished, out, err := r.agentWaitIfDone(taskID); finished {
+			return out, err
+		}
+		return r.runningAgentWaitView(taskID, "turn interrupted; task keeps running; a callback will be posted on completion")
+	}
+}
+
+func (r *Registry) agentWaitIfDone(taskID string) (bool, string, error) {
+	st, ok := r.Agents.Status(taskID)
+	if !ok || st == agentproc.StatusRunning {
+		return false, "", nil
+	}
+	out, err := r.finishedAgentWaitView(taskID)
+	return true, out, err
+}
+
+func (r *Registry) finishedAgentWaitView(taskID string) (string, error) {
+	t, ok := r.Agents.Get(taskID)
+	if !ok {
+		return "", fmt.Errorf("agent task not found")
+	}
+	view := taskView(t, true)
+	view["waited"] = true
+	return mustJSON(view), nil
+}
+
+func (r *Registry) runningAgentWaitView(taskID, note string) (string, error) {
+	t, ok := r.Agents.Get(taskID)
+	if !ok {
+		return "", fmt.Errorf("agent task not found")
+	}
+	view := taskView(t, false)
+	view["waited"] = true
+	view["note"] = note
+	return mustJSON(view), nil
 }
 
 // taskView is the poll-facing shape. detail=false omits bulky command/prompt while running.

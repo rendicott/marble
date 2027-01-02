@@ -635,6 +635,9 @@ func main() {
 
 	if agents != nil {
 		agents.OnFinish = func(sessionID, taskID string) {
+			if toolReg.IsAgentAwaited(taskID) {
+				return
+			}
 			if cont != nil {
 				for _, j := range cont.List(sessionID) {
 					if j != nil && !j.Cancelled && j.WaitTask == taskID {

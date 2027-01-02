@@ -30,6 +30,10 @@ type Request struct {
 	// withheld so the CLI uses its own login) or inherit (full harness env, API keys
 	// available). Empty defers to the configured default.
 	EnvMode string
+	// OnRegistered, if set, is called with the new task id after the task is in the
+	// manager map and before the child starts, so a waiter can mark the id before
+	// the process can exit and fire OnFinish.
+	OnRegistered func(taskID string)
 }
 
 // Result is returned to the Marble model (and stored on BG completion).

@@ -181,6 +181,46 @@ type Registry struct {
 	memIndexMu     sync.Mutex
 
 	mu sync.Mutex
+
+	// agentAwaitMu guards agentAwaited: background call_agent_process tasks whose
+	// tool call is blocking until the child exits. OnFinish skips PostContinuation
+	// for those ids because the result returns in the tool response.
+	agentAwaitMu sync.Mutex
+	agentAwaited map[string]struct{}
+}
+
+// MarkAgentAwaited records that a tool call is waiting on this background agent task.
+func (r *Registry) MarkAgentAwaited(taskID string) {
+	if r == nil || taskID == "" {
+		return
+	}
+	r.agentAwaitMu.Lock()
+	defer r.agentAwaitMu.Unlock()
+	if r.agentAwaited == nil {
+		r.agentAwaited = make(map[string]struct{})
+	}
+	r.agentAwaited[taskID] = struct{}{}
+}
+
+// ClearAgentAwaited drops the wait mark so a later OnFinish can post a callback.
+func (r *Registry) ClearAgentAwaited(taskID string) {
+	if r == nil || taskID == "" {
+		return
+	}
+	r.agentAwaitMu.Lock()
+	defer r.agentAwaitMu.Unlock()
+	delete(r.agentAwaited, taskID)
+}
+
+// IsAgentAwaited reports whether a tool call is currently blocking on this task.
+func (r *Registry) IsAgentAwaited(taskID string) bool {
+	if r == nil || taskID == "" {
+		return false
+	}
+	r.agentAwaitMu.Lock()
+	defer r.agentAwaitMu.Unlock()
+	_, ok := r.agentAwaited[taskID]
+	return ok
 }
 
 // Specs returns OpenAI tool definitions for built-ins + MCP (ADR-0005/0006).

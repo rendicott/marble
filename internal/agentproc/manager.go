@@ -324,6 +324,10 @@ func (m *Manager) StartBackground(sessionID string, req Request) (*Task, error) 
 	m.bySess[sessionID][id] = struct{}{}
 	m.mu.Unlock()
 
+	if req.OnRegistered != nil {
+		req.OnRegistered(id)
+	}
+
 	if err := cmd.Start(); err != nil {
 		m.finishTask(t, StatusFailed, nil, nil, err.Error())
 		m.release(sessionID)
@@ -634,6 +638,11 @@ func (m *Manager) prepare(req Request) (argv []string, cwd string, dcfg DriverCo
 	return argv, cwd, dcfg, nil
 }
 
+// ClampTimeout is the wall timeout StartBackground and RunSync apply for timeout_sec.
+func (m *Manager) ClampTimeout(sec int) time.Duration {
+	return m.clampTimeout(sec)
+}
+
 func (m *Manager) clampTimeout(sec int) time.Duration {
 	m.mu.Lock()
 	cfg := m.cfg
@@ -696,14 +705,17 @@ func (m *Manager) finishTask(t *Task, st Status, code *int, res *Result, errMsg 
 	now := time.Now()
 	t.EndedAt = &now
 	t.cancel = nil
-	if t.done != nil {
-		close(t.done)
-	}
+	done := t.done
 	sessionID, taskID := t.SessionID, t.ID
 	m.mu.Unlock()
 	m.notify(sessionID)
+	// OnFinish before close(done): a waiter blocked on Done must still see the
+	// awaited flag so the harness can skip the completion continuation.
 	if m.OnFinish != nil && sessionID != "" && taskID != "" {
 		m.OnFinish(sessionID, taskID)
+	}
+	if done != nil {
+		close(done)
 	}
 }
 

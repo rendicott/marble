@@ -225,7 +225,7 @@ func TestSystemPromptNamesDelegationDefault(t *testing.T) {
 		"Delegation:",
 		"do not fan that out",
 		"schedule_continuation with wait_for_task",
-		"Do not block this turn polling",
+		"Do not poll a background agent in a loop",
 	} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("system prompt missing delegation rule %q", want)

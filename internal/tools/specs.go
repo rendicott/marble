@@ -781,7 +781,7 @@ func allSpecs() []model.ToolSpec {
 				"required": []string{"url"},
 			}),
 		// call_agent_process (ADR-0014) — external coding harnesses
-		spec("call_agent_process", "Run an external coding agent headless (format=grok|claude|opencode|codex). Prefer background=true for app/multi-file work; poll {\"task_id\"}. Judge progress by progress.alive / alive_age_sec / phase / signals (session state, process I/O+CPU, child processes, output, cwd) — not identical poll text or missing file writes; agents often reason for many minutes before editing. stuck_hint means every measured signal has been quiet for stuck_after_sec; read stuck_reason before killing. Short implement prompts beat long CRITICAL essays. Defaults (agent_process.json): medium effort, --no-plan, max-turns~40, timeout~15m. context defaults to full+memory (session transcript + memory hits); pass context=[] or none for a throwaway isolated run. env_mode defaults to \"subscription\": API-key and base-URL vars are withheld so the child uses its own logged-in login; pass env_mode=\"inherit\" only when the child must authenticate with an API key. Kill: {\"task_id\",\"kill\":true}. Prefer Marble tools for simple edits.",
+		spec("call_agent_process", "Run an external coding agent headless (format=grok|claude|opencode|codex). background=true waits in-process by default and returns the completed result (status, exit_code, result) when the agent exits — do not poll and do not schedule_continuation for that call. Pass wait=false only to detach: that returns immediately with agent_task_id and the harness posts a completion callback automatically — do not poll in a loop and do not call schedule_continuation for it. Poll {\"task_id\"}, progress.alive / alive_age_sec / phase / signals, and stuck_hint apply only to detached (wait:false) tasks. Judge detached progress by those signals (session state, process I/O+CPU, child processes, output, cwd) — not identical poll text or missing file writes; agents often reason for many minutes before editing. stuck_hint means every measured signal has been quiet for stuck_after_sec; read stuck_reason before killing. Short implement prompts beat long CRITICAL essays. Defaults (agent_process.json): medium effort, --no-plan, max-turns~40, timeout~15m. context defaults to full+memory (session transcript + memory hits); pass context=[] or none for a throwaway isolated run. env_mode defaults to \"subscription\": API-key and base-URL vars are withheld so the child uses its own logged-in login; pass env_mode=\"inherit\" only when the child must authenticate with an API key. Kill: {\"task_id\",\"kill\":true}. Prefer Marble tools for simple edits.",
 			map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -803,11 +803,19 @@ func allSpecs() []model.ToolSpec {
 					},
 					"background": map[string]interface{}{
 						"type":        "boolean",
-						"description": "If true, return agent_task_id immediately (preferred for multi-minute jobs)",
+						"description": "If true, start a tracked background agent. Default wait=true blocks until it exits and returns the completed result. wait=false returns agent_task_id immediately; the harness posts a completion callback.",
+					},
+					"wait": map[string]interface{}{
+						"type":        "boolean",
+						"description": "With background=true: block until the agent exits (default true). wait=false detaches and returns immediately.",
+					},
+					"wait_timeout_sec": map[string]interface{}{
+						"type":        "integer",
+						"description": "With background=true and wait: cap how long this tool call blocks. Default is the task timeout (timeout_sec / agent_process.json). On expiry the task keeps running and a callback is posted when it finishes.",
 					},
 					"task_id": map[string]interface{}{
 						"type":        "string",
-						"description": "Poll an existing background agent task (or use with kill=true)",
+						"description": "Poll a detached (wait:false) background agent task, or use with kill=true. Do not poll in a loop; the harness posts a completion callback.",
 					},
 					"kill": map[string]interface{}{
 						"type":        "boolean",
