@@ -4,6 +4,20 @@
 
 > **MVP status.** Marble is intentionally minimal. A process-wide CLI model is always available as fallback; additional models live in a **Settings catalog** (per-session + optional cron pin). Optional **Google OAuth** allowlist (shared full-admin sessions) and a **single writer** per memory directory. Expect sharp edges; design decisions live in [`adr/`](adr/).
 
+## What's new in v0.4.54
+
+Highlights since **[v0.4.53](https://github.com/rendicott/marble/releases/tag/v0.4.53)**. `marble.db` moves to schema **v19** (v18 adds `payment_profiles`, v19 adds `continuation_jobs`); the memory index stays at **v2**. Restarts reconcile persisted continuations.
+
+- **`computer_ax` — accessibility tier for peers**: new `computer_ax` tool (`list|state|click`) over a peer's AT-SPI/UIA/AX tree via cua-driver. Captures native window chrome that CDP and screenshots cannot see (the Chrome PaymentRequest / Google Pay sheet is the motivating case). `peerhub.Caps.A11y` advertises the capability; peers without it are unaffected.
+- **Payment profiles (ADR-0045)**: `payment_profiles` + `payment_fill` — saved cards live in an oscrypt vault (never sqlite, never the transcript). Filling a PAN/CVV is **origin-gated**: keystrokes only enter frames whose host is on the processor allowlist (Stripe, Google Pay, PayPal, Braintree, Shift4, Adyen, Authorize.net, Square, Worldpay, Checkout.com). Card fills are confirm-gated (`risk=money`) before any keystroke; contact-only fills skip the gate. Settings → Payments manages profiles and the allowlist.
+- **`call_agent_process` waits in-process** when `background:true`: the tool blocks on the child's exit and returns the finished result instead of forcing poll turns. `wait:false` detaches to the harness's `OnFinish` callback (no `schedule_continuation` needed).
+- **Continuations survive restarts**: `schedule_continuation` jobs are persisted; on boot, overdue-but-recent jobs fire late with an explicit note, stale ones and `wait_for_task` jobs are marked lost truthfully.
+- **Model health is real**: health is marked from successful turns as well as probes (`ModelOK()`), `/api/health` exposes `model_ok`, and cron records `skipped_limp` reasons.
+- **Model fallback chain**: Settings → Models (or `PUT /api/models/fallback`) holds an ordered fallback chain. On a model-unavailable error a turn advances down the chain and stays there for the rest of the turn; a per-session chain overrides the global one.
+- **Clerk purge includes open/idle sessions**: "Purge stale" now sends `include_active:true` (closed-only was the old silent behavior); busy and system sessions are still skipped. Bulk purge modal + `POST /api/clerk/purge`.
+- **Message queue**: messages that arrive while a turn is running are queued rather than dropped; background task callbacks enqueue instead of interrupting.
+- **Skill-activation charms**: tool messages carry a `Skill` field and turn events carry `Skills`.
+
 ## What's new in v0.4.53
 
 Highlights since **[v0.4.52](https://github.com/rendicott/marble/releases/tag/v0.4.52)**. No schema change. `marble.db` stays at schema **v17**, the memory index at **v2**.
