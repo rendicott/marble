@@ -849,6 +849,58 @@ func (r *Registry) SetSessionSubprocessContext(id string, spec agentproc.Context
 	return s, nil
 }
 
+// SessionFallbackChain returns the per-session override, if any.
+func (r *Registry) SessionFallbackChain(id string) ([]string, bool, error) {
+	s, err := r.EnsureLoaded(id)
+	if err != nil {
+		return nil, false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return copyStringSlice(s.FallbackChain), s.FallbackChainSet, nil
+}
+
+// SetSessionFallbackChain sets a per-session override of the global fallback chain.
+// inherit=true clears the override so the session uses Settings → Models.
+// An empty chain with inherit=false means this session does not fall back.
+func (r *Registry) SetSessionFallbackChain(id string, chain []string, inherit bool) (*Session, error) {
+	s, err := r.EnsureLoaded(id)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if s.Status == "closed" {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("session is closed")
+	}
+	s.mu.Unlock()
+
+	var stored []string
+	if !inherit {
+		var verr error
+		stored, verr = ValidateFallbackChainIDs(r.sqldb, chain)
+		if verr != nil {
+			return nil, verr
+		}
+	}
+
+	s.mu.Lock()
+	if inherit {
+		s.FallbackChain = nil
+		s.FallbackChainSet = false
+	} else {
+		s.FallbackChain = stored
+		s.FallbackChainSet = true
+	}
+	s.dirty = true
+	s.UpdatedAt = time.Now()
+	s.mu.Unlock()
+
+	r.syncSessionRow(s)
+	_ = r.PersistSession(s)
+	return s, nil
+}
+
 // EffectiveModelFor returns resolve for session (interactive opts).
 func (r *Registry) EffectiveModelFor(id string) (EffectiveModel, error) {
 	s, err := r.EnsureLoaded(id)

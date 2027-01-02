@@ -15,6 +15,14 @@ import (
 // the Models screen writes it, and a section reset must not clear it.
 const SettingDefaultModelID = "default_model_id"
 
+// SettingModelFallbackChain is the ordered JSON array of catalog model ids
+// (and optionally "process") tried when the active model is unavailable.
+// Not part of KnownSettings: the Models screen writes it.
+const SettingModelFallbackChain = "model_fallback_chain"
+
+// MaxModelFallbackChain is the longest stored fallback list.
+const MaxModelFallbackChain = 16
+
 // KnownSettings is the allow-list for PUT /api/settings (ADR-0007 Q10).
 var KnownSettings = map[string]bool{
 	"blob_max_age_days":           true,
@@ -256,6 +264,113 @@ func (d *DB) clearDefaultModelIf(id string) {
 		return
 	}
 	_ = d.setSettingRaw(SettingDefaultModelID, "")
+}
+
+// GetModelFallbackChain returns the stored ordered catalog ids, or an empty slice.
+func (d *DB) GetModelFallbackChain() ([]string, error) {
+	if d == nil || d.SQL == nil {
+		return []string{}, nil
+	}
+	v, _, err := d.getSettingRaw(SettingModelFallbackChain)
+	if err != nil {
+		return []string{}, err
+	}
+	return ParseModelFallbackChain(v)
+}
+
+// ParseModelFallbackChain decodes a stored JSON array. Empty/blank is [].
+func ParseModelFallbackChain(v string) ([]string, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return []string{}, nil
+	}
+	var ids []string
+	if err := json.Unmarshal([]byte(v), &ids); err != nil {
+		return nil, fmt.Errorf("model_fallback_chain must be a JSON string array: %w", err)
+	}
+	return NormalizeModelFallbackChain(ids)
+}
+
+// NormalizeModelFallbackChain trims, drops blanks, and rejects duplicates / bad ids.
+func NormalizeModelFallbackChain(ids []string) ([]string, error) {
+	out := make([]string, 0, len(ids))
+	seen := map[string]bool{}
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if id != "process" && !modelIDRe.MatchString(id) {
+			return nil, fmt.Errorf("invalid model id %q", id)
+		}
+		if seen[id] {
+			return nil, fmt.Errorf("duplicate model id %q in fallback chain", id)
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	if len(out) > MaxModelFallbackChain {
+		return nil, fmt.Errorf("fallback chain max %d entries", MaxModelFallbackChain)
+	}
+	return out, nil
+}
+
+// SetModelFallbackChain stores the ordered fallback list. Each id must be
+// "process" or an enabled chat catalog row. Empty clears the chain.
+func (d *DB) SetModelFallbackChain(ids []string) error {
+	if d == nil || !d.Writable() {
+		return fmt.Errorf("database not writable")
+	}
+	norm, err := NormalizeModelFallbackChain(ids)
+	if err != nil {
+		return err
+	}
+	for _, id := range norm {
+		if id == "process" {
+			continue
+		}
+		row, err := d.GetModelCatalog(id)
+		if err != nil || row == nil {
+			return fmt.Errorf("model %q is not in the catalog", id)
+		}
+		if !row.Enabled {
+			return fmt.Errorf("model %q is disabled", id)
+		}
+		if NormalizeModelKind(row.Kind) == "image" {
+			return fmt.Errorf("model %q is an image-generation model and cannot be in the fallback chain", id)
+		}
+	}
+	raw, err := json.Marshal(norm)
+	if err != nil {
+		return err
+	}
+	return d.setSettingRaw(SettingModelFallbackChain, string(raw))
+}
+
+// stripFallbackChainIf drops id from the stored chain after delete/disable.
+func (d *DB) stripFallbackChainIf(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" || d == nil || !d.Writable() {
+		return
+	}
+	cur, err := d.GetModelFallbackChain()
+	if err != nil || len(cur) == 0 {
+		return
+	}
+	next := make([]string, 0, len(cur))
+	changed := false
+	for _, x := range cur {
+		if x == id {
+			changed = true
+			continue
+		}
+		next = append(next, x)
+	}
+	if !changed {
+		return
+	}
+	raw, _ := json.Marshal(next)
+	_ = d.setSettingRaw(SettingModelFallbackChain, string(raw))
 }
 
 // ValidateSetting checks a single key/value.

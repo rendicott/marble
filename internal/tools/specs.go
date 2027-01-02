@@ -227,7 +227,7 @@ func allSpecs() []model.ToolSpec {
 				},
 				"required": []string{"id"},
 			}),
-		spec("model_list", "List models: process CLI default plus catalog entries (enabled only in list; no secrets). After listing, use model_add to create missing entries or model_get for full detail.",
+		spec("model_list", "List models: process CLI default plus catalog entries (enabled only in list; no secrets). After listing, use model_add to create missing entries or model_get for full detail. Failover order is model_fallback_chain, not this list.",
 			map[string]interface{}{
 				"type":       "object",
 				"properties": map[string]interface{}{},
@@ -320,7 +320,17 @@ func allSpecs() []model.ToolSpec {
 					"preset_id": map[string]interface{}{"type": "string", "description": "enabled preset id from agent_preset_list, or empty to clear"},
 				},
 			}),
-		spec("session_set_model", "Set this session's catalog model_id for the *next* turn (empty string = process default). Clears subprocess session lock. Safe during the current turn. model_id must exist and be enabled (model_list / model_add first).",
+		spec("model_fallback_chain", "Get or set the ordered model fallback chain used when a chat call fails with a hard provider error (timeout, 5xx, 404 model-gone, connection, auth/rate-limit). Failover does not fire on user-content errors and does not pick the cheapest model. action=get|set. scope=global (Settings) or session (this session override). chain is catalog ids and/or process, tried in order after the active model. inherit=true on session scope clears the override. A fallback model may have lower quality or tighter limits; once chosen it is kept for the rest of the turn.",
+			map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"action":  map[string]interface{}{"type": "string", "description": "get (default) | set"},
+					"scope":   map[string]interface{}{"type": "string", "description": "global (default) | session"},
+					"chain":   map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "ordered catalog ids / process"},
+					"inherit": map[string]interface{}{"type": "boolean", "description": "session scope: clear override and use the global chain"},
+				},
+			}),
+		spec("session_set_model", "Set this session's catalog model_id for the *next* turn (empty string = process default). Clears subprocess session lock. Safe during the current turn. model_id must exist and be enabled (model_list / model_add first). Does not change the fallback chain — use model_fallback_chain for per-session failover order.",
 			map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{

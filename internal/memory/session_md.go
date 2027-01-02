@@ -23,6 +23,8 @@ type SessionMeta struct {
 	Workspace         string     `json:"workspace,omitempty"`
 	Model             string     `json:"model,omitempty"`
 	ModelID           string     `json:"model_id,omitempty"`           // catalog slug (ADR-0018)
+	FallbackChain     []string   `json:"fallback_chain,omitempty"`     // per-session override
+	FallbackChainSet  bool       `json:"fallback_chain_set,omitempty"` // true = use FallbackChain
 	AgentPresetID     string     `json:"agent_preset_id,omitempty"`    // ADR-0030 session lock
 	SubprocessContext string     `json:"subprocess_context,omitempty"` // ADR-0031 JSON
 	// AgentCWD is the routed-agent project directory, relative to the workspace.
@@ -127,6 +129,14 @@ func EncodeSession(doc *SessionDoc) string {
 	fmt.Fprintf(&b, "model: %q\n", doc.Model)
 	if doc.ModelID != "" {
 		fmt.Fprintf(&b, "model_id: %q\n", doc.ModelID)
+	}
+	if doc.FallbackChainSet {
+		raw, err := json.Marshal(doc.FallbackChain)
+		if err != nil {
+			raw = []byte("[]")
+		}
+		fmt.Fprintf(&b, "fallback_chain: %s\n", raw)
+		fmt.Fprintf(&b, "fallback_chain_set: true\n")
 	}
 	if doc.AgentPresetID != "" {
 		fmt.Fprintf(&b, "agent_preset_id: %q\n", doc.AgentPresetID)
@@ -321,6 +331,13 @@ func parseFrontMatter(fm string) (SessionMeta, error) {
 			m.Model = val
 		case "model_id":
 			m.ModelID = val
+		case "fallback_chain":
+			var ids []string
+			if err := json.Unmarshal([]byte(val), &ids); err == nil {
+				m.FallbackChain = ids
+			}
+		case "fallback_chain_set":
+			m.FallbackChainSet = val == "true" || val == "1" || val == "yes"
 		case "agent_preset_id":
 			m.AgentPresetID = val
 		case "agent_cwd":

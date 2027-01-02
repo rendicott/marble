@@ -286,6 +286,10 @@ func (r *Runner) runTurn(s *Session) {
 	}
 
 	client := r.clientFor(em)
+	em, client, fallbackTried := r.maybeHealthFallback(s, em, client)
+	s.mu.Lock()
+	s.ProviderModel = em.Model
+	s.mu.Unlock()
 	var toolSpecs []model.ToolSpec
 	if em.CapTools && r.Tools != nil {
 		toolSpecs = r.Tools.Specs()
@@ -627,25 +631,48 @@ func (r *Runner) runTurn(s *Session) {
 			soulLogged = true
 		}
 		chatOpts := model.ChatOpts{ReasoningEffort: effort, MaxTokens: cl.MaxTokens}
-		result, err := client.ChatWithOpts(ctx, outbound, toolSpecs, chatOpts)
-		if retryMax, ok := r.contextRetry(s, em, clampEst, cl, err); ok {
-			chatOpts.MaxTokens = retryMax
-			result, err = client.ChatWithOpts(ctx, outbound, toolSpecs, chatOpts)
-		}
-		// Provider rejected the image count: learn its cap, trim, retry once.
-		if err != nil && em.CapImages {
-			sent := countImageParts(prompt)
-			if n, ok := parseImageLimitError(err.Error(), sent); ok {
-				r.learnImageLimit(s, &em, n, sent, err.Error())
-				limit := s.ImageLimitFor(em).Effective
-				if limit <= 0 || limit > n {
-					limit = n
+		result, err := r.chatOnceTurn(ctx, s, &em, client, prompt, outbound, toolSpecs, chatOpts, clampEst, tc, &imageTrimNoted)
+		if err != nil && ctx.Err() == nil && !s.Progress().StopRequested {
+			origErr := err
+			for err != nil && model.LooksLikeUnavailable(err) {
+				next, nextClient, ok := r.fallbackAfterError(s, em, client, fallbackTried, err)
+				if !ok {
+					err = origErr
+					break
 				}
-				prompt, _ = applyImageLimit(prompt, limit)
-				noteRetainedImages(tc, prompt, limit)
-				imageTrimNoted = true // learnImageLimit already explained the trim
+				em = next
+				client = nextClient
+				s.mu.Lock()
+				s.ProviderModel = em.Model
+				s.mu.Unlock()
+				if em.CapTools && r.Tools != nil {
+					toolSpecs = r.Tools.Specs()
+				} else {
+					toolSpecs = nil
+				}
+				toolEst = estimateTools(toolSpecs)
+				budget = em.Budget()
+				prompt, _ = ApplyCapabilityFilter(prompt, em)
+				imgLimit = s.ImageLimitFor(em)
+				prompt, omittedImgs = applyImageLimit(prompt, imgLimit.Effective)
+				noteRetainedImages(tc, prompt, imgLimit.Effective)
 				outbound = r.buildOutbound(s, prompt)
-				result, err = client.ChatWithOpts(ctx, outbound, toolSpecs, chatOpts)
+				clampEst = estimateAll(outbound)
+				if len(toolSpecs) > 0 {
+					clampEst += toolEst
+				}
+				cl = ClampMaxTokens(em.ContextLimit, em.MaxOutput, clampEst, r.obsRatio(em))
+				if !cl.OK {
+					triedKey := fallbackKey(em)
+					fallbackTried[triedKey] = true
+					err = origErr
+					continue
+				}
+				chatOpts = model.ChatOpts{ReasoningEffort: effort, MaxTokens: cl.MaxTokens}
+				result, err = r.chatOnceTurn(ctx, s, &em, client, prompt, outbound, toolSpecs, chatOpts, clampEst, tc, &imageTrimNoted)
+			}
+			if err != nil {
+				err = origErr
 			}
 		}
 		if err == nil {

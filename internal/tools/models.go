@@ -27,6 +27,75 @@ func (r *Registry) modelList(_ string) (string, error) {
 	}), nil
 }
 
+func (r *Registry) modelFallbackChain(argsJSON string, tc *TurnContext) (string, error) {
+	var a struct {
+		Action  string   `json:"action"`
+		Scope   string   `json:"scope"`
+		Chain   []string `json:"chain"`
+		Inherit bool     `json:"inherit"`
+	}
+	_ = parseArgs(argsJSON, &a)
+	action := strings.ToLower(strings.TrimSpace(a.Action))
+	if action == "" {
+		action = "get"
+	}
+	scope := strings.ToLower(strings.TrimSpace(a.Scope))
+	if scope == "" {
+		scope = "global"
+	}
+	switch action {
+	case "get":
+		global := []string{}
+		if r.GetFallbackChain != nil {
+			ids, err := r.GetFallbackChain()
+			if err != nil {
+				return "", err
+			}
+			if ids != nil {
+				global = ids
+			}
+		}
+		out := map[string]interface{}{
+			"global": global,
+			"note":   "Failover fires only on a hard provider/model error (timeout, 5xx, 404, connection, auth/rate-limit). The active model is tried first, then this ordered chain. A fallback may have lower quality or tighter limits and is kept for the rest of the turn.",
+		}
+		if tc != nil && tc.SessionID != "" && r.GetSessionFallbackChain != nil {
+			chain, set, err := r.GetSessionFallbackChain(tc.SessionID)
+			if err != nil {
+				return "", err
+			}
+			out["session_override"] = set
+			if set {
+				out["session"] = chain
+			}
+		}
+		return mustJSON(out), nil
+	case "set":
+		if scope == "session" {
+			if r.SetSessionFallbackChain == nil {
+				return "", fmt.Errorf("session fallback chain not configured")
+			}
+			if tc == nil || strings.TrimSpace(tc.SessionID) == "" {
+				return "", fmt.Errorf("no current session")
+			}
+			if err := r.SetSessionFallbackChain(tc.SessionID, a.Chain, a.Inherit); err != nil {
+				return "", err
+			}
+			return r.modelFallbackChain(`{"action":"get"}`, tc)
+		}
+		if r.SetFallbackChain == nil {
+			return "", fmt.Errorf("model fallback chain not configured (database may be limp)")
+		}
+		ids, err := r.SetFallbackChain(a.Chain)
+		if err != nil {
+			return "", err
+		}
+		return mustJSON(map[string]interface{}{"global": ids, "scope": "global"}), nil
+	default:
+		return "", fmt.Errorf("action must be get or set")
+	}
+}
+
 func (r *Registry) sessionSetModel(argsJSON string, tc *TurnContext) (string, error) {
 	if r.SetSessionModel == nil {
 		return "", fmt.Errorf("session_set_model not configured")

@@ -31,6 +31,10 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		s.handleDefaultModel(w, r)
 		return
 	}
+	if path == "fallback" {
+		s.handleFallbackChain(w, r)
+		return
+	}
 	parts := strings.Split(path, "/")
 	id := parts[0]
 	if len(parts) == 2 && parts[1] == "health" {
@@ -75,11 +79,18 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 		id, _ := m["id"].(string)
 		m["is_default"] = id == effective
 	}
+	chain := []string{}
+	if d := s.db(); d != nil && d.Writable() {
+		if ids, err := d.GetModelFallbackChain(); err == nil && ids != nil {
+			chain = ids
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"models":              out,
 		"env_file_paths":      config.EnvFilePaths(),
 		"default_model_id":    effective,
 		"default_model_saved": saved,
+		"fallback_chain":      chain,
 	})
 }
 
@@ -129,6 +140,43 @@ func (s *Server) handleDefaultModel(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{
 		"default_model_id":    effective,
 		"default_model_saved": saved,
+	})
+}
+
+func (s *Server) handleFallbackChain(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPut && r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	d := s.db()
+	if d == nil || !d.Writable() {
+		http.Error(w, "database not writable", http.StatusServiceUnavailable)
+		return
+	}
+	if r.Method == http.MethodPut {
+		var body struct {
+			Chain []string `json:"chain"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		if err := d.SetModelFallbackChain(body.Chain); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		auth.LogAction("model_fallback_chain", fmt.Sprintf("n=%d", len(body.Chain)), auth.UserFromContext(r.Context()))
+	}
+	chain, err := d.GetModelFallbackChain()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if chain == nil {
+		chain = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"fallback_chain": chain,
 	})
 }
 

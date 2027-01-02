@@ -491,6 +491,28 @@ func main() {
 			"applies":         "next_turn",
 		}, nil
 	}
+	toolReg.GetFallbackChain = func() ([]string, error) {
+		if sqldb == nil || !sqldb.Writable() {
+			return []string{}, nil
+		}
+		return sqldb.GetModelFallbackChain()
+	}
+	toolReg.SetFallbackChain = func(chain []string) ([]string, error) {
+		if sqldb == nil || !sqldb.Writable() {
+			return nil, fmt.Errorf("database not writable")
+		}
+		if err := sqldb.SetModelFallbackChain(chain); err != nil {
+			return nil, err
+		}
+		return sqldb.GetModelFallbackChain()
+	}
+	toolReg.GetSessionFallbackChain = func(sessionID string) ([]string, bool, error) {
+		return reg.SessionFallbackChain(sessionID)
+	}
+	toolReg.SetSessionFallbackChain = func(sessionID string, chain []string, inherit bool) error {
+		_, err := reg.SetSessionFallbackChain(sessionID, chain, inherit)
+		return err
+	}
 	toolReg.ListAgentPresets = func() ([]map[string]interface{}, error) {
 		if sqldb == nil || !sqldb.Writable() {
 			return []map[string]interface{}{}, nil

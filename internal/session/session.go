@@ -115,6 +115,9 @@ type Summary struct {
 	// Model selection (ADR-0018)
 	ModelID string `json:"model_id,omitempty"`
 	Model   string `json:"model,omitempty"` // last effective provider string
+	// FallbackChain is the per-session override; omitted when inheriting global.
+	FallbackChain    []string `json:"fallback_chain,omitempty"`
+	FallbackChainSet bool     `json:"fallback_chain_set,omitempty"`
 	// AgentPresetID is subprocess session lock (ADR-0030); exclusive with ModelID.
 	AgentPresetID string `json:"agent_preset_id,omitempty"`
 	// AgentCWD is the routed-agent project directory, relative to the workspace.
@@ -160,6 +163,11 @@ type Session struct {
 
 	// ModelID is durable catalog slug ("" = process default). ADR-0018.
 	ModelID string
+	// FallbackChain is the per-session override of the global fallback chain.
+	// Used only when FallbackChainSet is true (empty then means no fallback).
+	FallbackChain []string
+	// FallbackChainSet is true when this session overrides the global chain.
+	FallbackChainSet bool
 	// ProviderModel is last effective provider model string (KD12).
 	ProviderModel string
 	// AgentPresetID locks user turns to a subprocess preset (ADR-0030). Exclusive with ModelID.
@@ -349,6 +357,8 @@ func (s *Session) summaryLocked(loaded bool) Summary {
 		Loaded:            loaded,
 		Dirty:             s.dirty,
 		ModelID:           s.ModelID,
+		FallbackChain:     copyStringSlice(s.FallbackChain),
+		FallbackChainSet:  s.FallbackChainSet,
 		Model:             s.ProviderModel,
 		AgentPresetID:     s.AgentPresetID,
 		AgentCWD:          s.AgentCWD,
@@ -669,6 +679,8 @@ func (s *Session) snapshotDocLocked(workspace, modelName string) *memory.Session
 			Workspace:         workspace,
 			Model:             model,
 			ModelID:           s.ModelID,
+			FallbackChain:     copyStringSlice(s.FallbackChain),
+			FallbackChainSet:  s.FallbackChainSet,
 			AgentPresetID:     s.AgentPresetID,
 			AgentCWD:          s.AgentCWD,
 			SubprocessContext: encodeSubprocessContext(s.subprocessContext),
@@ -721,6 +733,8 @@ func (s *Session) loadFromDocLocked(doc *memory.SessionDoc) {
 		s.Status = "active"
 	}
 	s.ModelID = doc.ModelID
+	s.FallbackChain = copyStringSlice(doc.FallbackChain)
+	s.FallbackChainSet = doc.FallbackChainSet
 	s.ProviderModel = doc.Model
 	s.AgentPresetID = doc.AgentPresetID
 	s.AgentCWD = doc.AgentCWD
@@ -910,6 +924,15 @@ func uiAttachmentsFromTranscript(in []memory.TranscriptAttachment) []UIAttachmen
 	for i, a := range in {
 		out[i] = UIAttachment(a)
 	}
+	return out
+}
+
+func copyStringSlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
 	return out
 }
 

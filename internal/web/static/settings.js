@@ -66,6 +66,14 @@
       "CLI --api-key-env: comma-separated environment variable names. First non-empty wins. Secret stays in the env only.",
     model_auth_configured:
       "Whether a non-empty API key was resolved at launch from those env vars.",
+    fallback_chain:
+      "Ordered backup models tried only after a hard failure of the active model (timeout, 5xx, 404 model-gone, connection error, auth or rate-limit). User-content errors do not fail over. Marble does not pick the cheapest model.",
+    fallback_order:
+      "The active session model is tried first. If it fails hard, Marble walks this list from top to bottom and skips the model that just failed.",
+    fallback_quality:
+      "A fallback model may have lower quality, a smaller context window, or fewer tools/images. Check the catalog row before adding it.",
+    fallback_sticky:
+      "Once a fallback model succeeds, Marble stays on it for the rest of that turn and does not bounce back mid-turn.",
     base_url:
       "Model API base URL (OpenAI-compatible /v1), NOT the Marble web server address. Marble itself is under Listen (addr). Example: http://host:8000/v1",
     context_limit:
@@ -2232,6 +2240,48 @@
         res.default_model_saved !== "process"
           ? `<p class="hint">Saved default <code class="mono">${escapeHtml(res.default_model_saved)}</code> is unavailable, so new sessions use the process default.</p>`
           : "";
+      const chain = Array.isArray(res.fallback_chain) ? res.fallback_chain.slice() : [];
+      const chatChoices = models.filter((m) => m.kind !== "image" && m.enabled !== false);
+      const chainRows = chain
+        .map((id, i) => {
+          const m = models.find((x) => (x.id || "") === id);
+          const label = (m && (m.display_name || m.id)) || id;
+          return `<div class="fallback-row" data-id="${escapeAttr(id)}">
+            <span class="fallback-ord mono" data-tip="${escapeAttr(TIPS.fallback_order)}" tabindex="0">${i + 1}</span>
+            <span class="fallback-name">${escapeHtml(label)}</span>
+            <code class="mono muted">${escapeHtml(id)}</code>
+            ${
+              editable
+                ? `<span class="fallback-actions">
+              <button type="button" class="icon-btn fallback-up" data-i="${i}" ${i === 0 ? "disabled" : ""} data-tip="${escapeAttr(TIPS.fallback_order)}">Up</button>
+              <button type="button" class="icon-btn fallback-down" data-i="${i}" ${i === chain.length - 1 ? "disabled" : ""} data-tip="${escapeAttr(TIPS.fallback_order)}">Down</button>
+              <button type="button" class="icon-btn fallback-del" data-i="${i}" data-tip="${escapeAttr(TIPS.fallback_chain)}">Remove</button>
+            </span>`
+                : ""
+            }
+          </div>`;
+        })
+        .join("");
+      const addOpts = chatChoices
+        .filter((m) => chain.indexOf(m.id) < 0)
+        .map((m) => `<option value="${escapeAttr(m.id)}">${escapeHtml(m.display_name || m.id)}</option>`)
+        .join("");
+      const fallbackHtml = `
+        <div class="settings-group fallback-chain" id="fallback-chain">
+          <h4 data-tip="${escapeAttr(TIPS.fallback_chain)}" tabindex="0">Fallback chain ${tip("fallback_chain")}</h4>
+          <p class="hint" data-tip="${escapeAttr(TIPS.fallback_chain)}">${escapeHtml(TIPS.fallback_chain)} ${tip("fallback_order")} ${tip("fallback_quality")} ${tip("fallback_sticky")}</p>
+          <p class="hint" data-tip="${escapeAttr(TIPS.fallback_quality)}">${escapeHtml(TIPS.fallback_quality)}</p>
+          <p class="hint" data-tip="${escapeAttr(TIPS.fallback_sticky)}">${escapeHtml(TIPS.fallback_sticky)}</p>
+          ${chainRows || `<p class="hint">No fallback models. A hard failure ends the turn.</p>`}
+          ${
+            editable
+              ? `<div class="fallback-add">
+            <select id="fallback-add-id" data-tip="${escapeAttr(TIPS.fallback_chain)}">${addOpts || `<option value="">No unused chat models</option>`}</select>
+            <button type="button" class="icon-btn" id="fallback-add" ${addOpts ? "" : "disabled"} data-tip="${escapeAttr(TIPS.fallback_order)}">Add</button>
+          </div>`
+              : ""
+          }
+        </div>`;
       const rows = models
         .map((m) => {
           const id = m.id || "";
@@ -2315,6 +2365,7 @@
         <p class="hint">Check <strong>Default</strong> on one model. New sessions start on it. If that model is missing, disabled, or an image model, new sessions use the process default (the model from harness launch). Cost fields are stored for a future spend ADR — Marble does not bill. Max 32 entries.</p>
         ${staleDefault}
         <p class="hint">API keys never go in the catalog — only <strong>env var names</strong>. Put <code class="mono">NAME=secret</code> in ${envPathsHint}. Files are re-read automatically (no harness restart for catalog models). Process env (systemd) is checked first.</p>
+        ${fallbackHtml}
         ${rows || "<p class='hint'>No catalog entries yet.</p>"}
         <div class="model-list-actions">
           ${editable ? `<button type="button" class="icon-btn" id="model-add">+ Add model</button>` : "<p class='hint'>Read-only (limp).</p>"}
@@ -2610,6 +2661,65 @@
           }
         };
       };
+      const saveChain = async (next) => {
+        await api("/api/models/fallback", { method: "PUT", body: JSON.stringify({ chain: next }) });
+        await renderModelsSection(editable);
+      };
+      const addFb = els.pane.querySelector("#fallback-add");
+      if (addFb) {
+        addFb.onclick = async () => {
+          const sel = els.pane.querySelector("#fallback-add-id");
+          const id = sel && sel.value;
+          if (!id) return;
+          try {
+            await saveChain(chain.concat([id]));
+          } catch (e) {
+            alert(e.message || String(e));
+          }
+        };
+      }
+      els.pane.querySelectorAll(".fallback-del").forEach((btn) => {
+        btn.onclick = async () => {
+          const i = parseInt(btn.getAttribute("data-i"), 10);
+          const next = chain.slice();
+          next.splice(i, 1);
+          try {
+            await saveChain(next);
+          } catch (e) {
+            alert(e.message || String(e));
+          }
+        };
+      });
+      els.pane.querySelectorAll(".fallback-up").forEach((btn) => {
+        btn.onclick = async () => {
+          const i = parseInt(btn.getAttribute("data-i"), 10);
+          if (i <= 0) return;
+          const next = chain.slice();
+          const tmp = next[i - 1];
+          next[i - 1] = next[i];
+          next[i] = tmp;
+          try {
+            await saveChain(next);
+          } catch (e) {
+            alert(e.message || String(e));
+          }
+        };
+      });
+      els.pane.querySelectorAll(".fallback-down").forEach((btn) => {
+        btn.onclick = async () => {
+          const i = parseInt(btn.getAttribute("data-i"), 10);
+          if (i >= chain.length - 1) return;
+          const next = chain.slice();
+          const tmp = next[i + 1];
+          next[i + 1] = next[i];
+          next[i] = tmp;
+          try {
+            await saveChain(next);
+          } catch (e) {
+            alert(e.message || String(e));
+          }
+        };
+      });
       const add = els.pane.querySelector("#model-add");
       if (add) add.onclick = () => openEditor(null);
       els.pane.querySelectorAll(".model-copy").forEach((btn) => {

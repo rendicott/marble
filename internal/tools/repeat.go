@@ -24,7 +24,7 @@ const (
 var readOnlyTools = map[string]bool{
 	"file_read": true, "list_files": true, "codebase_summary": true, "grep": true, "glob": true,
 	"memory_search": true, "memory_fetch": true, "skill_search": true, "skill_load": true,
-	"cron_list": true, "cron_get": true, "model_list": true, "model_get": true,
+	"cron_list": true, "cron_get": true, "model_list": true, "model_get": true, "model_fallback_chain": true,
 	"agent_preset_list": true, "agent_preset_get": true, "mpub_list": true, "mpub_get": true,
 	"web_fetch": true,
 }

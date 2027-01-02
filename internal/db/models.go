@@ -392,6 +392,7 @@ WHERE id=?`,
 	}
 	if !r.Enabled || NormalizeModelKind(r.Kind) == "image" {
 		d.clearDefaultModelIf(r.ID)
+		d.stripFallbackChainIf(r.ID)
 	}
 	return nil
 }
@@ -410,6 +411,7 @@ func (d *DB) DeleteModelCatalog(id string) error {
 		return fmt.Errorf("model not found")
 	}
 	d.clearDefaultModelIf(strings.TrimSpace(id))
+	d.stripFallbackChainIf(strings.TrimSpace(id))
 	return nil
 }
 

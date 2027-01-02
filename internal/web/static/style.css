@@ -2341,6 +2341,40 @@ button.tip {
   gap: 0.4rem;
   margin: 0.25rem 0 0.85rem;
 }
+.fallback-chain h4 {
+  margin: 0 0 0.35rem;
+  font-size: 0.92rem;
+}
+.fallback-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  padding: 0.35rem 0;
+  border-top: 1px solid var(--border);
+}
+.fallback-ord {
+  min-width: 1.2rem;
+  color: var(--muted);
+}
+.fallback-name {
+  font-weight: 600;
+}
+.fallback-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 0.3rem;
+  flex-wrap: wrap;
+}
+.fallback-add {
+  display: flex;
+  gap: 0.4rem;
+  margin-top: 0.55rem;
+  flex-wrap: wrap;
+}
+.fallback-add select {
+  min-width: 12rem;
+}
 .ctx-presets {
   display: flex;
   flex-wrap: wrap;

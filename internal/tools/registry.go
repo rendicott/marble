@@ -125,11 +125,15 @@ type Registry struct {
 	ShellMax     time.Duration
 
 	// Model catalog helpers (ADR-0018) — wired from main
-	ListModels      func() ([]map[string]interface{}, error)
-	GetModel        func(id string) (map[string]interface{}, error)
-	CreateModel     func(row db.ModelCatalogRow) (map[string]interface{}, error)
-	UpdateModel     func(row db.ModelCatalogRow) (map[string]interface{}, error)
-	SetSessionModel func(sessionID, modelID string) (map[string]interface{}, error)
+	ListModels              func() ([]map[string]interface{}, error)
+	GetModel                func(id string) (map[string]interface{}, error)
+	CreateModel             func(row db.ModelCatalogRow) (map[string]interface{}, error)
+	UpdateModel             func(row db.ModelCatalogRow) (map[string]interface{}, error)
+	SetSessionModel         func(sessionID, modelID string) (map[string]interface{}, error)
+	GetFallbackChain        func() ([]string, error)
+	SetFallbackChain        func(chain []string) ([]string, error)
+	GetSessionFallbackChain func(sessionID string) (chain []string, set bool, err error)
+	SetSessionFallbackChain func(sessionID string, chain []string, inherit bool) error
 	// Agent presets (ADR-0030)
 	ListAgentPresets            func() ([]map[string]interface{}, error)
 	GetAgentPreset              func(id string) (map[string]interface{}, error)
@@ -404,6 +408,8 @@ func (r *Registry) executeObserved(name, argsJSON string, tc *TurnContext) Obser
 		out, err = r.modelAdd(argsJSON)
 	case "model_update":
 		out, err = r.modelUpdate(argsJSON)
+	case "model_fallback_chain":
+		out, err = r.modelFallbackChain(argsJSON, tc)
 	case "session_set_model":
 		out, err = r.sessionSetModel(argsJSON, tc)
 	case "agent_preset_list":
