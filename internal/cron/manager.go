@@ -24,10 +24,10 @@ const (
 
 // FireResult is returned by FireFunc.
 type FireResult struct {
-	SessionID     string
+	SessionID      string
 	CreatedSession bool
-	Status        string // ok | skipped_busy | skipped_limp | error
-	Error         string
+	Status         string // ok | skipped_busy | skipped_limp | error
+	Error          string
 }
 
 // FireFunc injects prompt into session (creating if needed) and starts a turn.
@@ -43,10 +43,12 @@ type Manager struct {
 	db      *db.DB
 	onFire  FireFunc
 	healthy HealthyFunc
+	// SkipReason, if set, is recorded on skipped_limp runs so the pause is diagnosable.
+	SkipReason func() string
 
-	mu       sync.Mutex
-	stop     chan struct{}
-	running  int32 // concurrent in-flight fires
+	mu         sync.Mutex
+	stop       chan struct{}
+	running    int32 // concurrent in-flight fires
 	pruneEvery time.Duration
 	lastPrune  time.Time
 }
@@ -104,23 +106,23 @@ type UpdateInput struct {
 
 // Job is the API/tool view of a cron job.
 type Job struct {
-	ID           string  `json:"id"`
-	Name         string  `json:"name"`
-	Enabled      bool    `json:"enabled"`
-	ScheduleKind string  `json:"schedule_kind"`
-	CronExpr     string  `json:"cron_expr,omitempty"`
-	IntervalSec  int     `json:"interval_sec,omitempty"`
-	Timezone     string  `json:"timezone"`
-	SessionID    string  `json:"session_id,omitempty"`
-	Prompt       string  `json:"prompt"`
-	CreatedBy    string  `json:"created_by"`
-	CreatedAt    string  `json:"created_at"`
-	UpdatedAt    string  `json:"updated_at"`
-	NextRunAt    string  `json:"next_run_at,omitempty"`
-	LastRunAt    string  `json:"last_run_at,omitempty"`
-	LastStatus   string  `json:"last_status,omitempty"`
-	LastError    string  `json:"last_error,omitempty"`
-	RunCount     int     `json:"run_count"`
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Enabled      bool     `json:"enabled"`
+	ScheduleKind string   `json:"schedule_kind"`
+	CronExpr     string   `json:"cron_expr,omitempty"`
+	IntervalSec  int      `json:"interval_sec,omitempty"`
+	Timezone     string   `json:"timezone"`
+	SessionID    string   `json:"session_id,omitempty"`
+	Prompt       string   `json:"prompt"`
+	CreatedBy    string   `json:"created_by"`
+	CreatedAt    string   `json:"created_at"`
+	UpdatedAt    string   `json:"updated_at"`
+	NextRunAt    string   `json:"next_run_at,omitempty"`
+	LastRunAt    string   `json:"last_run_at,omitempty"`
+	LastStatus   string   `json:"last_status,omitempty"`
+	LastError    string   `json:"last_error,omitempty"`
+	RunCount     int      `json:"run_count"`
 	MaxRuns      *int     `json:"max_runs,omitempty"`
 	ModelID      string   `json:"model_id,omitempty"`
 	Preview      []string `json:"preview,omitempty"`
@@ -504,10 +506,17 @@ func (m *Manager) fireJob(job db.CronJobRow, runNow bool) Run {
 
 	if m.healthy != nil && !m.healthy() {
 		run.Status = "skipped_limp"
+		run.Error = "model unavailable or harness limp"
+		if m.SkipReason != nil {
+			if why := m.SkipReason(); why != "" {
+				run.Error = why
+			}
+		}
 		run.FinishedAt = FormatRFC3339(time.Now())
 		_ = m.db.InsertCronRun(run)
 		job.LastRunAt = run.FinishedAt
 		job.LastStatus = run.Status
+		job.LastError = run.Error
 		job.UpdatedAt = run.FinishedAt
 		_ = m.db.UpdateCronJob(job)
 		return runFromRow(run)

@@ -31,7 +31,8 @@ import (
 // v16: tool_call_log (tool-call telemetry)
 // v17: sessions.browser_profile (ADR-0044 per-session profile override)
 // v18: payment_profiles (ADR-0045; PAN/CVV live in the oscrypt vault, not columns)
-const CurrentSchemaVersion = 18
+// v19: continuation_jobs (durable schedule_continuation across harness restarts)
+const CurrentSchemaVersion = 19
 
 // Mode is normal dual-write or limp (files-only).
 type Mode string
@@ -209,6 +210,10 @@ func (d *DB) upgradeSchema(fromVer int) error {
 			}
 		case 17:
 			if err := d.migrateV17toV18(); err != nil {
+				return err
+			}
+		case 18:
+			if err := d.migrateV18toV19(); err != nil {
 				return err
 			}
 		default:

@@ -648,6 +648,14 @@ func (r *Runner) runTurn(s *Session) {
 				result, err = client.ChatWithOpts(ctx, outbound, toolSpecs, chatOpts)
 			}
 		}
+		if err == nil {
+			if client != nil {
+				client.MarkHealthy()
+			}
+			if r.Client != nil {
+				r.Client.MarkHealthy()
+			}
+		}
 		if err != nil {
 			stopNote = stopMessage(err, s)
 			lowErr := strings.ToLower(err.Error())
@@ -1292,6 +1300,9 @@ Be dense but complete. Output markdown summary only.\n\n%s`, style, src)
 	result, err := client.Chat(ctx, summaryMsgs, nil)
 	if err != nil {
 		return "", err
+	}
+	if r.Client != nil {
+		r.Client.MarkHealthy()
 	}
 	summary := strings.TrimSpace(result.Message.Content.PlainText())
 	if summary == "" {

@@ -170,13 +170,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	modelOK := true
 	modelErr := ""
 	if s.Client != nil {
-		hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := s.Client.Health(hctx)
-		cancel()
-		if err != nil {
-			modelOK = false
-			modelErr = err.Error()
+		if !s.Client.HealthKnown() {
+			hctx, cancel := context.WithTimeout(ctx, model.HealthProbeTimeout)
+			_ = s.Client.Probe(hctx)
+			cancel()
 		}
+		modelOK = s.Client.ModelOK()
+		modelErr = s.Client.LastHealthError()
 	}
 	out := map[string]interface{}{
 		"ok":              true,

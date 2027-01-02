@@ -12,7 +12,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -630,6 +629,7 @@ func main() {
 		return false
 	})
 	cont.Notify = notifyPending
+	cont.SetStore(sqldb)
 	toolReg.Cont = cont
 	defer cont.Stop()
 
@@ -682,8 +682,6 @@ func main() {
 	toolReg.PaymentDB = sqldb
 
 	// ADR-0015 cron: durable schedules → inject prompt + start turn
-	var modelOK atomicBool
-	modelOK.set(true)
 	cronMgr := cron.New(sqldb, func(jobID, jobName, sessionID, prompt, modelID string) cron.FireResult {
 		var s *session.Session
 		created := false
@@ -721,8 +719,20 @@ func main() {
 		if sqldb != nil && sqldb.Mode == db.ModeLimp {
 			return false
 		}
-		return modelOK.get()
+		return client.ModelOK()
 	})
+	cronMgr.SkipReason = func() string {
+		if sqldb != nil && sqldb.Mode == db.ModeLimp {
+			if sqldb.Reason != "" {
+				return "database limp: " + sqldb.Reason
+			}
+			return "database limp"
+		}
+		if err := client.LastHealthError(); err != "" {
+			return "model unavailable: " + err
+		}
+		return "model unavailable"
+	}
 	toolReg.Cron = cronMgr
 	defer cronMgr.Stop()
 	if sqldb.Writable() {
@@ -901,6 +911,11 @@ func main() {
 	} else if n > 0 {
 		log.Printf("watch: reconcile scheduled %d wake(s)", n)
 	}
+	if late, lost, err := cont.Reconcile(); err != nil {
+		log.Printf("WARNING: continuation reconcile: %v", err)
+	} else if late > 0 || lost > 0 {
+		log.Printf("continuation: reconcile fired %d late, marked %d lost", late, lost)
+	}
 
 	httpSrv := &http.Server{
 		Addr:              cfg.Addr,
@@ -909,23 +924,16 @@ func main() {
 	}
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
-		if err := client.Health(ctx); err != nil {
-			modelOK.set(false)
-			log.Printf("model health: %v (will retry from UI)", err)
+		if err := client.Probe(context.Background()); err != nil {
+			log.Printf("model health: %v (cron paused until a probe or turn succeeds)", err)
 		} else {
-			modelOK.set(true)
 			log.Printf("model ok: %s", cfg.Model)
 		}
 		// periodic model health for cron pause (ADR-0015 Q14)
 		t := time.NewTicker(60 * time.Second)
 		defer t.Stop()
 		for range t.C {
-			cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
-			err := client.Health(cctx)
-			ccancel()
-			modelOK.set(err == nil)
+			_ = client.Probe(context.Background())
 		}
 	}()
 
@@ -989,19 +997,6 @@ func displayAddr(addr string) string {
 	}
 	return addr
 }
-
-// atomicBool is a small helper for model-health flag used by cron.
-type atomicBool struct{ v int32 }
-
-func (a *atomicBool) set(ok bool) {
-	if ok {
-		atomic.StoreInt32(&a.v, 1)
-	} else {
-		atomic.StoreInt32(&a.v, 0)
-	}
-}
-
-func (a *atomicBool) get() bool { return atomic.LoadInt32(&a.v) == 1 }
 
 // runRepairSessions: marble-harness repair-sessions [-memory DIR] [-apply]
 // Fixes session Markdown damaged by the pre-v0.4.11 loader (see sessionrepair).

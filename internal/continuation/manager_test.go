@@ -1,9 +1,12 @@
 package continuation
 
 import (
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/rendicott/marble/internal/db"
 )
 
 type recorder struct {
@@ -177,5 +180,195 @@ func TestCancelSingleJob(t *testing.T) {
 		if j.ID == b.ID && j.Cancelled {
 			t.Fatal("cancel touched a sibling job")
 		}
+	}
+}
+
+func openContDB(t *testing.T) *db.DB {
+	t.Helper()
+	d, err := db.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	return d
+}
+
+func TestPersistReloadKeepsFutureJob(t *testing.T) {
+	d := openContDB(t)
+	rec := &recorder{}
+	m := New(rec.onFire, nil)
+	m.SetStore(d)
+	j, err := m.Schedule("s1", "later", 3600, "", "hold")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Stop()
+
+	rec2 := &recorder{}
+	m2 := New(rec2.onFire, nil)
+	defer m2.Stop()
+	m2.SetStore(d)
+	late, lost, err := m2.Reconcile()
+	if err != nil || late != 0 || lost != 0 {
+		t.Fatalf("late=%d lost=%d err=%v", late, lost, err)
+	}
+	got := m2.List("s1")
+	if len(got) != 1 || got[0].ID != j.ID || got[0].Fired || got[0].Prompt != "later" {
+		t.Fatalf("%+v", got)
+	}
+	time.Sleep(600 * time.Millisecond)
+	if f, _ := rec2.counts(); f != 0 {
+		t.Fatal("future job fired on reload")
+	}
+}
+
+func TestReconcileLateDelayFiresWithRestartPrompt(t *testing.T) {
+	d := openContDB(t)
+	due := time.Now().Add(-2 * time.Minute)
+	if err := d.UpsertContinuationJob(db.ContinuationJobRow{
+		ID: "late1", SessionID: "s1", Prompt: "finish the report", Label: "rpt",
+		FireAt: due.UTC().Format(time.RFC3339Nano), CreatedAt: due.Add(-time.Hour).UTC().Format(time.RFC3339Nano),
+		Source: SourceAgent,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec := &recorder{}
+	m := New(rec.onFire, nil)
+	defer m.Stop()
+	m.SetStore(d)
+	late, lost, err := m.Reconcile()
+	if err != nil || late != 1 || lost != 0 {
+		t.Fatalf("late=%d lost=%d err=%v", late, lost, err)
+	}
+	waitFor(t, func() bool { f, _ := rec.counts(); return f == 1 })
+	rec.mu.Lock()
+	got := rec.fired[0]
+	rec.mu.Unlock()
+	if !strings.Contains(got.Prompt, "fired late after a harness restart") {
+		t.Fatalf("prompt %q", got.Prompt)
+	}
+	if !strings.Contains(got.Prompt, "finish the report") {
+		t.Fatalf("original prompt missing: %q", got.Prompt)
+	}
+	listed := m.List("s1")[0]
+	if !listed.Fired || listed.Reason != "delay" {
+		t.Fatalf("%+v", listed)
+	}
+}
+
+func TestReconcileStaleDelayMarkedLost(t *testing.T) {
+	d := openContDB(t)
+	due := time.Now().Add(-48 * time.Hour)
+	if err := d.UpsertContinuationJob(db.ContinuationJobRow{
+		ID: "stale1", SessionID: "s1", Prompt: "old work",
+		FireAt: due.UTC().Format(time.RFC3339Nano), CreatedAt: due.Add(-time.Hour).UTC().Format(time.RFC3339Nano),
+		Source: SourceAgent,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec := &recorder{}
+	m := New(rec.onFire, nil)
+	defer m.Stop()
+	m.SetStore(d)
+	late, lost, err := m.Reconcile()
+	if err != nil || late != 0 || lost != 1 {
+		t.Fatalf("late=%d lost=%d err=%v", late, lost, err)
+	}
+	time.Sleep(600 * time.Millisecond)
+	if f, _ := rec.counts(); f != 0 {
+		t.Fatal("stale job should not fire")
+	}
+	got := m.List("s1")[0]
+	if !got.Fired || got.Reason != "lost" || !strings.Contains(got.Outcome, "lost: harness restart") {
+		t.Fatalf("%+v", got)
+	}
+	row, err := d.GetContinuationJob("stale1")
+	if err != nil || !row.Fired || !strings.Contains(row.Outcome, "overdue") {
+		t.Fatalf("%+v %v", row, err)
+	}
+}
+
+func TestReconcileWaitTaskMarkedLostAndWakes(t *testing.T) {
+	d := openContDB(t)
+	if err := d.UpsertContinuationJob(db.ContinuationJobRow{
+		ID: "wait1", SessionID: "s1", Prompt: "check the agent",
+		FireAt:   time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano),
+		WaitTask: "agent-9", CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		Source: SourceAgent,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec := &recorder{}
+	m := New(rec.onFire, func(string) bool { return false })
+	defer m.Stop()
+	m.SetStore(d)
+	late, lost, err := m.Reconcile()
+	if err != nil || late != 0 || lost != 1 {
+		t.Fatalf("late=%d lost=%d err=%v", late, lost, err)
+	}
+	waitFor(t, func() bool { f, _ := rec.counts(); return f == 1 })
+	rec.mu.Lock()
+	got := rec.fired[0]
+	rec.mu.Unlock()
+	if !strings.Contains(got.Prompt, "background task agent-9 is no longer running") {
+		t.Fatalf("prompt %q", got.Prompt)
+	}
+	if !strings.Contains(got.Prompt, "check the agent") {
+		t.Fatalf("original prompt missing: %q", got.Prompt)
+	}
+	listed := m.List("s1")[0]
+	if listed.Reason != "lost" || !strings.Contains(listed.Outcome, "task is gone") {
+		t.Fatalf("%+v", listed)
+	}
+}
+
+func TestReconcileSkipsWatchLeftovers(t *testing.T) {
+	d := openContDB(t)
+	if err := d.UpsertContinuationJob(db.ContinuationJobRow{
+		ID: "wjob", SessionID: "s1", Prompt: "watch wake",
+		FireAt:   time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano),
+		WaitTask: "bg-1", CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		Source: SourceWatch, WatchID: "w_1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec := &recorder{}
+	m := New(rec.onFire, nil)
+	defer m.Stop()
+	m.SetStore(d)
+	if _, _, err := m.Reconcile(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(600 * time.Millisecond)
+	if f, _ := rec.counts(); f != 0 {
+		t.Fatal("watch leftover continuation fired")
+	}
+	row, err := d.GetContinuationJob("wjob")
+	if err != nil || !row.Cancelled {
+		t.Fatalf("%+v %v", row, err)
+	}
+}
+
+func TestNoRestartFireSemanticsUnchanged(t *testing.T) {
+	d := openContDB(t)
+	rec := &recorder{}
+	m := New(rec.onFire, nil)
+	defer m.Stop()
+	m.SetStore(d)
+	if _, _, err := m.Reconcile(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Schedule("s1", "go on", 1, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { f, _ := rec.counts(); return f == 1 })
+	rec.mu.Lock()
+	got := rec.fired[0]
+	rec.mu.Unlock()
+	if got.Prompt != "go on" || got.Reason != "delay" {
+		t.Fatalf("%+v", got)
+	}
+	if strings.Contains(got.Prompt, "harness restart") {
+		t.Fatal("live fire should keep the original prompt")
 	}
 }

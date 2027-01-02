@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -132,7 +133,18 @@ type Client struct {
 	// omitTemperature is set once the provider rejects the temperature param
 	// (e.g. newer Claude models: "temperature is deprecated for this model").
 	omitTemperature atomic.Bool
+
+	healthMu    sync.Mutex
+	healthOK    bool
+	healthKnown bool
+	healthErr   string
+	// ProbeTimeout overrides HealthProbeTimeout when > 0 (tests).
+	ProbeTimeout time.Duration
 }
+
+// HealthProbeTimeout is how long /v1/models or the chat fallback may take.
+// Some gateways hang /v1/models for >10s while chat/completions still works.
+const HealthProbeTimeout = 30 * time.Second
 
 // New creates a Client. baseURL should include /v1 (no trailing slash required).
 // apiKey may be empty for unauthenticated local models (ADR-0016).
@@ -149,6 +161,7 @@ func New(baseURL, model string, maxTokens int, apiKey string, httpTimeout time.D
 		HTTPClient: &http.Client{
 			Timeout: httpTimeout,
 		},
+		healthOK: true,
 	}
 }
 
@@ -201,6 +214,7 @@ func (c *Client) ChatWithOpts(ctx context.Context, messages []Message, tools []T
 			totalLatency += res.LatencyMs
 		}
 		if err == nil {
+			c.MarkHealthy()
 			res.LatencyMs = totalLatency
 			res.ReasoningEffortApplied = effort
 			if i > 0 {
@@ -333,6 +347,97 @@ func looksLikeTemperatureRejected(err error) bool {
 		strings.Contains(low, "not allowed") ||
 		strings.Contains(low, "invalid") ||
 		strings.Contains(low, "400")
+}
+
+// MarkHealthy records that a model request succeeded. Cron pause and /api/health
+// read this so a hanging /v1/models cannot declare a working model dead.
+func (c *Client) MarkHealthy() {
+	if c == nil {
+		return
+	}
+	c.healthMu.Lock()
+	c.healthOK = true
+	c.healthKnown = true
+	c.healthErr = ""
+	c.healthMu.Unlock()
+}
+
+// MarkUnhealthy records that both the models probe and the chat fallback failed.
+func (c *Client) MarkUnhealthy(err error) {
+	if c == nil {
+		return
+	}
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	c.healthMu.Lock()
+	c.healthOK = false
+	c.healthKnown = true
+	c.healthErr = msg
+	c.healthMu.Unlock()
+}
+
+// ModelOK reports the last known health. Unknown starts as true so cron is not
+// paused before the first probe finishes.
+func (c *Client) ModelOK() bool {
+	if c == nil {
+		return true
+	}
+	c.healthMu.Lock()
+	defer c.healthMu.Unlock()
+	return c.healthOK
+}
+
+// HealthKnown reports whether Probe or a successful turn has recorded a result.
+func (c *Client) HealthKnown() bool {
+	if c == nil {
+		return false
+	}
+	c.healthMu.Lock()
+	defer c.healthMu.Unlock()
+	return c.healthKnown
+}
+
+// LastHealthError is the last probe failure, or "" when the model is ok.
+func (c *Client) LastHealthError() string {
+	if c == nil {
+		return ""
+	}
+	c.healthMu.Lock()
+	defer c.healthMu.Unlock()
+	return c.healthErr
+}
+
+// Probe checks /v1/models, then falls back to a 1-token chat completion when
+// that listing hangs or fails. A working chat path keeps ModelOK true.
+func (c *Client) Probe(ctx context.Context) error {
+	if c == nil {
+		return fmt.Errorf("no model client")
+	}
+	timeout := HealthProbeTimeout
+	if c.ProbeTimeout > 0 {
+		timeout = c.ProbeTimeout
+	}
+	modelsCtx, cancel := context.WithTimeout(ctx, timeout)
+	err := c.Health(modelsCtx)
+	cancel()
+	if err == nil {
+		c.MarkHealthy()
+		return nil
+	}
+	chatCtx, cancel2 := context.WithTimeout(ctx, timeout)
+	_, chatErr := c.chatOnce(chatCtx, []Message{{
+		Role: "user", Content: ContentFromText("ping"),
+	}}, nil, "", 1)
+	cancel2()
+	if chatErr == nil {
+		c.MarkHealthy()
+		return nil
+	}
+	combined := fmt.Errorf("models: %v; chat: %v", err, chatErr)
+	c.MarkUnhealthy(combined)
+	return combined
 }
 
 // Health hits /models to verify connectivity.
