@@ -42,7 +42,7 @@
             Show snoozed
             <span id="clerk-snoozed-badge" class="clerk-snoozed-badge" hidden></span>
           </label>
-          <label class="clerk-purge muted" title="Delete closed sessions idle longer than this many days">
+          <label class="clerk-purge muted" title="Delete sessions idle longer than this many days, including open/idle (busy and system sessions are skipped)">
             <input type="number" id="clerk-purge-days" min="1" step="1" value="30" aria-label="Stale after days" />
             <span>d</span>
             <button type="button" id="clerk-purge" class="icon-btn clerk-purge-btn danger">Purge stale</button>

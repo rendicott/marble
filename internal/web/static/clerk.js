@@ -315,17 +315,17 @@
     try {
       const preview = await api("/api/clerk/purge", {
         method: "POST",
-        body: JSON.stringify({ days, dry_run: true }),
+        body: JSON.stringify({ days, dry_run: true, include_active: true }),
       });
       const n = (preview && (preview.count || (preview.ids && preview.ids.length))) || 0;
       if (!n) {
-        showStatus("No closed sessions stale > " + days + " days");
+        showStatus("No sessions idle > " + days + " days");
         return;
       }
-      if (!confirm("Delete " + n + " sessions stale > " + days + " days?")) return;
+      if (!confirm("Delete " + n + " sessions (including open/idle) idle > " + days + " days?")) return;
       const res = await api("/api/clerk/purge", {
         method: "POST",
-        body: JSON.stringify({ days, dry_run: false }),
+        body: JSON.stringify({ days, dry_run: false, include_active: true }),
       });
       const deleted = (res && (res.deleted || res.count)) || 0;
       if (window.MarbleAPI && typeof window.MarbleAPI.refreshSessions === "function") {
